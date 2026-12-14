@@ -142,6 +142,62 @@ impl Frame {
         })
     }
 
+    /// Non-consuming parse of a frame header from a byte slice.
+    ///
+    /// Used by readers that keep a persistent receive buffer (frames may
+    /// arrive back-to-back in one TCP read; the trailing bytes of the next
+    /// frame must survive the current read). Returns the parsed frame; the
+    /// caller slices the payload out of the buffer afterwards.
+    pub fn parse_peek(buf: &[u8]) -> Result<Self> {
+        if buf.len() < FRAME_HEADER_SIZE {
+            return Err(Error::Incomplete);
+        }
+
+        let mut calc_xor: u8 = 0;
+        for i in 0..19 {
+            calc_xor ^= buf[i];
+        }
+        if calc_xor != buf[19] {
+            return Err(Error::ChecksumMismatch);
+        }
+
+        let handle = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+        let msg_type = buf[4];
+        let body_len = i32::from_le_bytes(buf[6..10].try_into().unwrap());
+        let response_code = i32::from_le_bytes(buf[10..14].try_into().unwrap());
+        let affected_rows = i32::from_le_bytes(buf[14..18].try_into().unwrap());
+        let compress_flag = buf[18];
+
+        let msg_is_result = msg_type == crate::message::ACK
+            || msg_type == crate::message::EXEC_RESPONSE
+            || msg_type == 160;
+        let update_count = if msg_is_result && buf.len() >= 32 {
+            u64::from_le_bytes(buf[24..32].try_into().unwrap())
+        } else {
+            0
+        };
+        let server_encoding = if (msg_type == crate::message::STARTUP_RESPONSE
+            || msg_type == crate::message::LOGIN_RESPONSE)
+            && buf.len() >= 29
+        {
+            buf[28]
+        } else {
+            0
+        };
+
+        Ok(Frame {
+            handle,
+            msg_type,
+            body_len,
+            response_code,
+            affected_rows,
+            compress_flag,
+            update_count,
+            server_encoding,
+            header_area: buf[20..64].try_into().unwrap(),
+        })
+    }
+
     /// Encode this frame header into a `BytesMut` buffer.
     pub fn encode(&self) -> BytesMut {
         let mut buf = BytesMut::with_capacity(FRAME_HEADER_SIZE);
@@ -162,8 +218,10 @@ impl Frame {
         }
         buf[19] = cs;
 
-        // Fill remaining 44 bytes with zeros (20-63)
-        buf.put_bytes(0, 44);
+        // Serialize the per-message parameters (opts area, bytes 20-63).
+        // Dropping these silently breaks e.g. FETCH (start/end/id all zero)
+        // and STATEMENT_ALLOCATE (readBaseColName flag).
+        buf.put_slice(&self.header_area);
 
         debug_assert_eq!(buf.len(), FRAME_HEADER_SIZE);
         buf

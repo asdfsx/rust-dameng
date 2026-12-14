@@ -994,7 +994,7 @@ impl ExecResponse {
 }
 
 /// Parse one uniform 32-byte column header + variable strings (zq.go:1396-1460).
-fn parse_column(payload: &[u8], cur: &mut usize, encoding: ServerEncoding) -> Result<Column> {
+pub(crate) fn parse_column(payload: &[u8], cur: &mut usize, encoding: ServerEncoding) -> Result<Column> {
     fn u16le(p: &[u8], off: usize) -> Result<u16> {
         if off + 2 > p.len() {
             return Err(Error::Incomplete);
@@ -1033,6 +1033,15 @@ fn parse_column(payload: &[u8], cur: &mut usize, encoding: ServerEncoding) -> Re
     let type_name = take(type_name_len, cur);
     let table_name = take(table_len, cur);
     let schema_name = take(schema_len, cur);
+    // readBaseColName=1 (our StatementAllocate requests it): the server
+    // appends a length-prefixed base column name after the four strings
+    // (go-dm zq.go dm_build_652). Skipping it would desynchronize every
+    // subsequent field by 2 + len bytes.
+    if *cur + 2 <= payload.len() {
+        let base_len = u16le(payload, *cur)? as usize;
+        *cur += 2;
+        let _base_name = take(base_len, cur);
+    }
 
     let lob = item_flag & 0x02 != 0;
     let (lob_tab_id, lob_col_id) = if lob {

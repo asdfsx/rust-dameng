@@ -1,0 +1,10 @@
+[package]
+name = "bench_tokio_dameng"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio-dameng = { path = "../../tokio-dameng" }
+tokio = { version = "1", features = ["rt", "macros"] }
+
+[workspace]

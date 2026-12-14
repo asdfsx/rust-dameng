@@ -158,7 +158,7 @@ impl LoginMessage {
     pub fn encode_frame(
         &self,
         challenge: &[u8],
-        iso_level: IsolationLevel,
+        _iso_level: IsolationLevel,
         client_tz_minutes: i16,
     ) -> Vec<u8> {
         let payload = self.encode_payload(challenge);
@@ -168,13 +168,31 @@ impl LoginMessage {
         frame[4] = crate::message::LOGIN;
         frame[6..10].copy_from_slice(&(payload.len() as i32).to_le_bytes());
 
-        // Offset 24: isolation level (i32 LE) in the reserved area
-        frame[24..28].copy_from_slice(&iso_level.to_protocol_value().to_le_bytes());
+        // Offset 20: clientType = 5 (i32 LE). clientType 0 sessions are
+        // degraded server-side: DML hits -6506 read-only-transaction errors
+        // and BIND_EXEC2 result sets reject FETCH with -2002 ("SQL statement
+        // not prepared"). The official drivers (go-dm, dm-pure, and our own
+        // DES-login capture) all declare clientType 5.
+        frame[20..24].copy_from_slice(&5i32.to_le_bytes());
+        // Offset 24: isolation level = -1 (server default). The official
+        // drivers do NOT pin an isolation level here (dm-pure login opts
+        // [4..8] = ff ff ff ff; the DES-login capture writes -1 as well) —
+        // an explicit READ COMMITTED (1) changes statement lifetime rules:
+        // the server frees the statement after the first inline batch and
+        // FETCH pagination fails with -2002. Isolation levels set by the
+        // user are applied via SET_ISOLATION (msg 52) after login.
+        frame[24..28].copy_from_slice(&(-1i32).to_le_bytes());
         // Offset 32: session read-only flag = 0 (read-write)
         frame[32] = 0;
         // Offset 33: client local timezone in MINUTES (i16 LE) — zq.go:2060
         // (Dm_build_435 = 33); the server uses it as the session timezone.
         frame[33..35].copy_from_slice(&client_tz_minutes.to_le_bytes());
+        // Offset 40/41/42: rwSeparate=0, NewLobFlag=1, osAuthType=0 —
+        // matches the official encrypted-login header (wire capture,
+        // go-dm 8.1.5.88).
+        frame[40] = 0;
+        frame[41] = 1;
+        frame[42] = 0;
 
         // XOR checksum over bytes 0-18 at offset 19
         let mut cs: u8 = 0;
@@ -411,9 +429,11 @@ mod tests {
 
     #[test]
     fn test_login_encode_frame_isolation_level() {
-        // The isolation level must land at header offset 24 (i32 LE).
-        // Level 0 (Read Uncommitted) makes DM sessions read-only -> DML fails
-        // with -6506, so the login frame must carry the client's level.
+        // The isolation level field at header offset 24 (i32 LE) carries the
+        // SERVER DEFAULT (-1): the official drivers (dm-pure login opts
+        // [4..8] = ff ff ff ff) do not pin a level here — an explicit READ
+        // COMMITTED changes statement lifetime rules and breaks FETCH
+        // pagination (-2002). Levels are applied via SET_ISOLATION (52).
         let login = LoginMessage::new("SYSDBA", "SYSDBA", "localhost");
         let frame = login.encode_frame(&[], IsolationLevel::ReadCommitted, 480); // +08:00
 
@@ -421,7 +441,7 @@ mod tests {
         let body_len = i32::from_le_bytes([frame[6], frame[7], frame[8], frame[9]]);
         assert_eq!(body_len as usize, frame.len() - FRAME_HEADER_SIZE);
         let level = i32::from_le_bytes([frame[24], frame[25], frame[26], frame[27]]);
-        assert_eq!(level, 1); // ReadCommitted
+        assert_eq!(level, -1); // server default, level applied via SET_ISOLATION
         assert_eq!(frame[32], 0); // session read-write flag
         let tz = i16::from_le_bytes([frame[33], frame[34]]);
         assert_eq!(tz, 480, "client timezone minutes must land at header @33");
@@ -433,6 +453,7 @@ mod tests {
         }
         assert_eq!(cs, frame[19]);
 
+        // The level field stays -1 regardless of the requested level.
         let serializable = login.encode_frame(&[], IsolationLevel::Serializable, 480);
         let level = i32::from_le_bytes([
             serializable[24],
@@ -440,6 +461,6 @@ mod tests {
             serializable[26],
             serializable[27],
         ]);
-        assert_eq!(level, 3);
+        assert_eq!(level, -1);
     }
 }

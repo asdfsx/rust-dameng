@@ -117,6 +117,27 @@ pub struct FetchResponse {
 }
 
 impl FetchResponse {
+    /// Check whether a contiguous length-prefixed row chain starts at
+    /// `start` and covers the payload exactly. Each row is a u16 rlen
+    /// covering the whole row; a valid chain ends precisely at the payload
+    /// end. Used to tell "rows only" frames from "descriptors + rows".
+    fn row_chain_valid(payload: &[u8], start: usize) -> bool {
+        let mut p = start;
+        let mut n = 0usize;
+        while p + 2 <= payload.len() {
+            let rlen = u16::from_le_bytes([payload[p], payload[p + 1]]) as usize;
+            if rlen < 12 || p + rlen > payload.len() {
+                return false;
+            }
+            p += rlen;
+            n += 1;
+            if n > 1_000_000 {
+                return false;
+            }
+        }
+        p == payload.len() && n > 0
+    }
+
     /// Parse a FETCH response from the frame header reserved area + payload.
     ///
     /// Official layout (zq.go:1767-1802):
@@ -136,21 +157,64 @@ impl FetchResponse {
         let total_row_count =
             i64::from_le_bytes(header_area[0..8].try_into().unwrap()); // abs offset 20
         let row_count = u32::from_le_bytes(header_area[8..12].try_into().unwrap()); // abs 28
-        let col_count = columns.len();
+        let _ = row_count;
 
         let mut rows: Vec<Row> = Vec::new();
-        let mut cur = 0usize;
-        for _ in 0..row_count {
-            if cur + 2 + 8 + 2 * col_count > payload.len() {
-                break;
+        // Two frame shapes reach this parser:
+        // - EXEC inline data frame: column descriptors followed by the first
+        //   row batch (the header @22..24 "col_field" is unreliable — the
+        //   server writes 1 for a 2-column query);
+        // - pure FETCH frames: rows only.
+        // Adaptive detection: if the payload is already a valid row chain,
+        // walk from 0; otherwise skip descriptors until a valid row chain
+        // appears (validated by walking it to the exact end of the payload).
+        let mut walk_from = 0usize;
+        let mut cols: Vec<Column> = Vec::new();
+        if !Self::row_chain_valid(payload, 0) {
+            let mut cur = 0usize;
+            while cur + 32 <= payload.len() && cols.len() < 512 {
+                let before = cur;
+                match super::response::parse_column(payload, &mut cur, server_encoding) {
+                    Ok(col) => {
+                        cols.push(col);
+                        if Self::row_chain_valid(payload, cur) {
+                            walk_from = cur;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        cur = before;
+                        break;
+                    }
+                }
             }
-            cur += 2; // row size + flags
-            let rec_id = i64::from_le_bytes(payload[cur..cur + 8].try_into().unwrap());
-            cur += 8;
+            walk_from = if Self::row_chain_valid(payload, cur) { cur } else { walk_from };
+        }
+        // Row width: the caller-known columns if provided (pure FETCH
+        // frames), otherwise the descriptors parsed above (EXEC inline
+        // data frame).
+        let col_count = if columns.is_empty() { cols.len() } else { columns.len() };
+        if col_count == 0 {
+            return Ok(FetchResponse { total_row_count, columns: cols, rows: Vec::new() });
+        }
+        // Body-driven row walk (dm-pure parse_rows_param): each row is
+        // length-prefixed (u16 rlen covering the whole row) and the loop
+        // runs until the body is exhausted. The frame's declared row count
+        // is only a hint — trusting it drops trailing rows in the final
+        // batch (e.g. 1120 declared vs 1189 present).
+        let mut pos = walk_from;
+        while pos + 2 <= payload.len() {
+            let rlen = u16::from_le_bytes([payload[pos], payload[pos + 1]]) as usize;
+            let row_end = pos + rlen;
+            if rlen == 0 || row_end <= pos + 2 || row_end > payload.len() {
+                break; // rlen=0 or invalid (trailing residue)
+            }
+            let rec_id = i64::from_le_bytes(payload[pos + 2..pos + 10].try_into().unwrap());
+            let mut cur = pos + 10; // rlen(2) + rec_id(8)
             cur += 2 * col_count; // offsets table
             let mut values: Vec<Option<Vec<u8>>> = Vec::with_capacity(col_count);
             for _ in 0..col_count {
-                if cur + 2 > payload.len() {
+                if cur + 2 > row_end {
                     values.push(None);
                     continue;
                 }
@@ -159,14 +223,14 @@ impl FetchResponse {
                 match len {
                     NULL_MARKER => values.push(None),
                     OFFROW_MARKER => {
-                        if cur + 4 > payload.len() {
+                        if cur + 4 > row_end {
                             values.push(None);
                             continue;
                         }
                         let dlen =
                             u32::from_le_bytes(payload[cur..cur + 4].try_into().unwrap()) as usize;
                         cur += 4;
-                        if cur + dlen > payload.len() {
+                        if cur + dlen > row_end {
                             values.push(None);
                             continue;
                         }
@@ -174,7 +238,8 @@ impl FetchResponse {
                         cur += dlen;
                     }
                     n => {
-                        if cur + n as usize > payload.len() {
+                        let n = n as usize;
+                        if cur + n > row_end {
                             values.push(None);
                             continue;
                         }
@@ -183,14 +248,20 @@ impl FetchResponse {
                     }
                 }
             }
-            let mut row = Row::new(values, Arc::new(columns.to_vec()), server_encoding);
+            let row_cols = if columns.is_empty() {
+                cols.clone()
+            } else {
+                columns.to_vec()
+            };
+            let mut row = Row::new(values, Arc::new(row_cols), server_encoding);
             row.row_id = (rec_id & 0xffff) as u16;
             rows.push(row);
+            pos = row_end;
         }
 
         Ok(FetchResponse {
             total_row_count,
-            columns: vec![],
+            columns: cols,
             rows,
         })
     }
@@ -212,8 +283,9 @@ mod tests {
         let mut header = [0u8; 44];
         header[0..8].copy_from_slice(&100i64.to_le_bytes()); // @20 total
         header[8..12].copy_from_slice(&1u32.to_le_bytes()); // @28 batch rows
-        // payload: one row of one INT column = [size][flags][rec_id 8B][offset 2B][len 2B][4B data]
+        // payload: one row of one INT column = [rlen=18][rec_id 8B][offset 2B][len 2B][4B data]
         let mut payload = vec![0u8; 2 + 8 + 2 + 2 + 4];
+        payload[0..2].copy_from_slice(&18u16.to_le_bytes()); // rlen covers the whole row
         payload[12] = 4; // cell length u16 LE at 12..14 = 4
         payload[14..18].copy_from_slice(&7i32.to_le_bytes());
 

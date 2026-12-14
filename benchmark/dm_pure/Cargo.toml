@@ -1,0 +1,9 @@
+[package]
+name = "bench_dm_pure"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+dm-pure = "1.2.4"
+
+[workspace]
