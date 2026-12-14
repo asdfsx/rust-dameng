@@ -1,0 +1,69 @@
+# Dameng 驱动性能对比基准
+
+对比四个 DM8 驱动在同一机器、同一数据库（本地 Docker 容器 `cm-test-dameng`，DM8 8.1.2.x，127.0.0.1:5236，SYSDBA）上的表现。
+
+## 目录结构
+
+| 目录 | 驱动 | 语言 | 说明 |
+|---|---|---|---|
+| `tokio-dameng/` | rust-dameng（本仓库 tokio 异步驱动） | Rust | crate `bench_tokio_dameng` |
+| `dm_pure/` | dm-pure 1.2.4（crates.io 官方纯 Rust 驱动） | Rust | crate `bench_dm_pure` |
+| `dm-go/` | go-dm 官方 Go 驱动 | Go | 经 `/tmp/go-dm-fixed` 修补副本构建（见该目录 README） |
+| `dmPython/` | dmPython 官方 Python 驱动 | Python | 见下方“无法运行”说明 |
+
+## 测试负载
+
+- **A**：2000 次单行 SELECT 往返（`SELECT 1 FROM DUAL`）——测小请求延迟
+- **B**：1000 次参数化 INSERT（自动提交）——测写吞吐
+- **C**：单查询取回 20000 行（`SELECT LEVEL, LEVEL*2 FROM DUAL CONNECT BY LEVEL <= 20000`）——测大批量结果集分页取回
+
+每轮跑 3 次，取中位数；同一轮内三个驱动顺序执行，共享机器噪声。
+
+## 结果（ms，macOS x64 宿主机，2026-12-14）
+
+| 驱动 | A 中位数 | B 中位数 | C 中位数 | rows |
+|---|---|---|---|---|
+| dm-go（官方 Go） | 1502 | 7234 | 34 | 20000 ✓ |
+| dm-pure（官方 Rust） | 4483 | 9795 | 49 | 20000 ✓ |
+| **tokio-dameng（本仓库）** | 5364 | 7365 | 57 | 20000 ✓ |
+
+原始数据：
+
+| 轮次 | tokio A/B/C | dm-pure A/B/C | dm-go A/B/C |
+|---|---|---|---|
+| r1 | 5364 / 7365 / 57 | 2429 / 9615 / 59 | 1038 / 6321 / 34 |
+| r2 | 6268 / 8676 / 36 | 4483 / 9795 / 49 | 1502 / 7234 / 48 |
+| r3 | 4623 / 7157 / 62 | 5534 / 14031 / 31 | 1895 / 12903 / 34 |
+
+结论：
+
+- **C（2 万行取回）三者同量级**（34–57ms）。本仓库修复行丢失 bug 后与官方驱动一致。
+- **B（参数化 INSERT）本仓库与 dm-go 相当**，略快于 dm-pure。
+- **A（小 SELECT 往返）本仓库慢于两个官方驱动约 3–4 倍**——每条 SELECT 走 READY + EXEC + ACK + 数据帧 + FETCH(空批) 的完整往返，且无预编译语句缓存复用；后续可做语句缓存/管道化优化。
+
+## dmPython 无法运行
+
+dmPython 是 C 扩展，需链接 DM 客户端库：macOS 宿主机无对应 `.dylib`，`cm-test-dameng` 容器内无 python3（此前已验证）。故本轮不含 dmPython 数据。
+
+## 本次基准期间修复的驱动缺陷
+
+1. **SELECT 结果丢失首批评次（rows=19900/19931 而非 20000）**
+   根因：EXEC 响应的内联数据帧列描述符解析少读每列 2 字节的 `baseName` 字段（go-dm `zq.go dm_build_652`：`readBaseColName=1` 时服务器在 4 个名称串后追加长度前缀 base 列名），导致描述符/行边界错位、内联 100 行全部丢失，FETCH 从错误行号续取。
+   修复：`dameng-protocol/src/message/response.rs parse_column` 消费 baseName 字段；`fetch.rs from_wire` 改为自适应行链校验（行链 = rlen 链恰好覆盖整个 payload）；`tokio-dameng/src/client.rs read_exec_response` 解析并保留内联行，FETCH 从 `rows.len()` 续取；rec_id 偏移修正为 `pos+2..pos+10`。
+   验证：20000 行取回，逐行断言 `LEVEL=1..20000`、`LEVEL*2` 精确；dm-pure/dm-go 同负载 rows=20000 一致。
+
+## 复现方式
+
+```bash
+# tokio
+cd benchmark/tokio-dameng && CARGO_TARGET_DIR=/tmp/bt5 cargo build --release
+DM_PASS=SYSDBA001 /tmp/bt5/release/bench_tokio_dameng
+
+# dm-pure
+cd benchmark/dm_pure && CARGO_TARGET_DIR=/tmp/bt5 cargo build --release
+DM_PASS=SYSDBA001 /tmp/bt5/release/bench_dm_pure
+
+# dm-go（需 /tmp/go-dm-fixed 修补副本，见 dm-go/README.md）
+cd benchmark/dm-go && go build -o /tmp/bt5/bench_dmgo .
+DM_PASS=SYSDBA001 /tmp/bt5/bench_dmgo
+```

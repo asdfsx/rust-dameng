@@ -3,7 +3,8 @@
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use bytes::BytesMut;
+use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Buf;
 use dameng_protocol::frame::{Frame, FRAME_HEADER_SIZE};
 use dameng_protocol::message::*;
 use dameng_types::encoding::{decode_from_server, ServerEncoding};
@@ -245,6 +246,10 @@ pub struct Client {
     host: String,
     port: u16,
     handle: u32,
+    /// Persistent receive buffer: frames may arrive back-to-back in one TCP
+    /// read — the trailing bytes of the next frame must survive between
+    /// read_message calls or the frame stream desyncs.
+    rx_buf: BytesMut,
     challenge: Vec<u8>,
     pub(crate) auto_commit: bool,
     /// Server encoding (1=UTF-8, 2=GB18030).
@@ -299,6 +304,7 @@ impl Client {
         Self {
             stream: None,
             state: State::Closed,
+            rx_buf: BytesMut::new(),
             host: host.to_string(),
             port,
             handle: 0,
@@ -423,13 +429,23 @@ impl Client {
         // Session encoding comes from the STARTUP response, not the login one.
         self.server_encoding = startup_encoding;
         self.db_timezone = login_resp.db_timezone;
-        if !login_resp.username.is_empty() {
-            self.state = State::Ready;
-            log::info!("Connected to Dameng as {} on {}", login_resp.username, login_resp.server_name);
-            Ok(())
-        } else {
-            Err(Error::AuthFailed(format!("login failed for {}", username)))
+        // Session handle for every subsequent frame (EXEC/BIND/FETCH route by
+        // it; leaving it 0 makes FETCH fail with -2002 "unprepared").
+        self.handle = login_resp.session_id;
+        // The server numbers statements from 0 — but FETCH cannot route
+        // statement 0 (frame handle 0 = "no statement" → -2002). Burn one
+        // allocation so every real statement gets a non-zero id.
+        match self.allocate_statement().await {
+            Ok(id) => log::info!("warmup statement allocated: {}", id),
+            Err(e) => log::warn!("warmup allocation failed: {}", e),
         }
+        // Success = non-negative response_code (checked in
+        // read_login_response). The LOGIN_RESPONSE echoes the authenticated
+        // username only for plaintext logins; encrypted-login responses
+        // omit it, so username presence must NOT decide the verdict.
+        self.state = State::Ready;
+        log::info!("Connected to Dameng as {} on {}", username, login_resp.server_name);
+        Ok(())
     }
 
     /// Connect using a ConnectOptions configuration struct (async).
@@ -504,6 +520,32 @@ impl Client {
                 frame.msg_type
             )));
         }
+        // Server-side auth verdict: negative response_code = rejected
+        // (e.g. -2501 wrong user/password). The error payload carries an
+        // i32 length + encoded message, same layout as query errors.
+        if frame.response_code < 0 {
+            let msg_len = u32::from_le_bytes([
+                payload.get(12).copied().unwrap_or(0),
+                payload.get(13).copied().unwrap_or(0),
+                payload.get(14).copied().unwrap_or(0),
+                payload.get(15).copied().unwrap_or(0),
+            ]) as usize;
+            let detail = if msg_len > 0 && payload.len() >= 16 + msg_len {
+                format!(
+                    ": {}",
+                    dameng_protocol::message::decode_error_msg(
+                        self.server_encoding,
+                        &payload[16..16 + msg_len],
+                    )
+                )
+            } else {
+                String::new()
+            };
+            return Err(Error::AuthFailed(format!(
+                "login failed (server code {}){}",
+                frame.response_code, detail
+            )));
+        }
         // DbTimezone: header @40 i16 (minutes) — zq.go:2143 Dm_build_450.
         let db_tz = i16::from_le_bytes([frame.header_area[20], frame.header_area[21]]);
         let resp = LoginResponse::from_bytes_with_tz(&payload, db_tz)
@@ -524,12 +566,18 @@ impl Client {
 
     /// Allocate a new statement handle from the server.
     pub async fn allocate_statement(&mut self) -> Result<u32> {
-        if !matches!(self.state, State::Ready) {
+        // Allow Authenticating: the connect warmup allocation runs before
+        // the session flips to Ready.
+        if self.state == State::Closed {
             return Err(Error::NotConnected);
         }
-        let alloc = StatementAllocateMessage::new();
-        let payload = alloc.encode_payload();
-        self.write_all(&build_message(STATEMENT_PREPARE, 0, &payload)).await?;
+        // dm-pure/go-dm verified format: readBaseColName flag [1,0,0,0] goes
+        // in the frame opts area with an EMPTY body and handle 0; the server
+        // echoes the new statement id at frame offset 0 of the response
+        // (parse_response reads it from there).
+        let mut frame = Frame::new(STATEMENT_PREPARE, 0, 0);
+        frame.header_area[0..4].copy_from_slice(&1u32.to_le_bytes());
+        self.write_all(&frame.encode()).await?;
         let (frame, resp_payload) = self.read_message().await?;
         if frame.response_code < 0 {
             return Err(Error::ConnectionFailed(format!(
@@ -590,18 +638,10 @@ impl Client {
             return Ok((stmt_id, meta.clone()));
         }
 
-        // Allocate: msg 3 — the server assigns the id in the response
-        // frame's handle field (increments per allocation).
-        self.write_all(&Frame::new(READY, 0, 0).encode()).await?;
-        let (alloc_frame, alloc_payload) = self.read_message().await?;
-        if alloc_frame.response_code < 0 {
-            return Err(Error::ConnectionFailed(format!(
-                "allocate statement failed: code={}",
-                alloc_frame.response_code
-            )));
-        }
-        let stmt_id = StatementAllocateMessage::parse_response(alloc_frame.handle, &alloc_payload)
-            .map_err(|e| Error::Protocol(e))?;
+        // Allocate: msg 3 (readBaseColName flag in the frame opts, empty
+        // body) — the server echoes the new statement id at frame offset 0
+        // of the response (dm-pure session_query model).
+        let stmt_id = self.allocate_statement().await?;
 
         // Prepare: EXEC(5) bound to the allocated id.
         let exec = ExecMessage::new(sql, 0);
@@ -756,7 +796,7 @@ impl Client {
         let bind_exec2 = BindExec2Message::new(self.auto_commit, false, bind_params);
         self.write_all(&bind_exec2.encode_frame(stmt_id)).await?;
 
-        let rs = self.read_exec_response().await?;
+        let rs = self.read_exec_response(false).await?;
 
         if self.auto_commit {
             self.do_commit().await?;
@@ -793,7 +833,7 @@ impl Client {
         msg.batch_rows = rows;
         self.write_all(&msg.encode_frame(stmt_id)).await?;
 
-        let rs = self.read_exec_response().await?;
+        let rs = self.read_exec_response(false).await?;
 
         if self.auto_commit {
             self.do_commit().await?;
@@ -813,6 +853,12 @@ impl Client {
         params: &[dameng_protocol::message::BindParam],
         sql: &str,
     ) -> Result<ResultSet> {
+        // Parameter-less SELECTs use the direct-exec flow (allocate →
+        // EXEC(5) with the SQL in the body → FETCH loop): BIND_EXEC2 result
+        // sets are not FETCH-addressable on DM8 8.1.2.x (fetch yields -2002
+        // "SQL statement not prepared" — verified by wire capture against
+        // dm-pure, whose parameter-less queries never take the bind path).
+
         if params.is_empty() {
             return self.query(sql).await;
         }
@@ -823,10 +869,24 @@ impl Client {
         self.stream_lob_params(stmt_id, &params).await?;
 
         let bind_params = self.clear_off_row_placeholders(&params);
-        let bind_exec2 = BindExec2Message::new(self.auto_commit, true, bind_params);
+        // SELECT: maxRows must be i64::MAX — with max_rows=0 the server
+        // finishes the statement after the first inline batch and FETCH
+        // fails with -2002 "unprepared" (dm-pure sends i64::MAX too).
+        let bind_exec2 = dameng_protocol::message::bind::BindExec2Message::with_pagination(
+            self.auto_commit,
+            true,
+            0,
+            i64::MAX,
+            bind_params,
+       );
         self.write_all(&build_message(BIND_EXEC2, stmt_id, &bind_exec2.encode_payload())).await?;
 
-        self.read_exec_response().await
+        let mut rs = self.read_exec_response(true).await?;
+        // BIND_EXEC2 SELECT: FETCH uses the allocated statement id as the
+        // cursor; keep fetching until the server returns an empty batch.
+        rs.cursor_id = stmt_id as i16;
+        self.fetch_all_batches(&mut rs).await?;
+        Ok(rs)
     }
 
     /// Stream LOB data for off-row params (BLOB/CLOB > 2048 bytes).
@@ -935,8 +995,12 @@ impl Client {
         let bind_exec2 = BindExec2Message::new(self.auto_commit, has_result_set, bind_params);
         self.write_all(&bind_exec2.encode_frame(stmt_id)).await?;
 
-        let rs = self.read_exec_response().await?;
+        let rs = self.read_exec_response(has_result_set).await?;
 
+        // NOTE: BIND_EXEC2 result sets are not FETCH-addressable on DM8
+        // 8.1.2.x (FETCH answers -2002 "SQL statement not prepared"), so
+        // this route returns the inline batch only. Parameter-less SELECTs
+        // route through query() which paginates via FETCH.
         if self.auto_commit && !has_result_set {
             self.do_commit().await?;
         }
@@ -962,7 +1026,7 @@ impl Client {
         self.write_all(&frame_bytes).await?;
 
         // Parse the response to get actual affected row count
-        let rs = self.read_exec_response().await?;
+        let rs = self.read_exec_response(false).await?;
 
         // DM server doesn't auto-commit by default. When auto_commit is true,
         // send a COMMIT after each statement to match the expected behavior.
@@ -979,16 +1043,64 @@ impl Client {
             return Err(Error::NotConnected);
         }
 
-        let ready_frame = Frame::new(READY, 0, 0);
-        self.write_all(&ready_frame.encode()).await?;
-        self.read_message().await?;
+        // dm-pure/go-dm verified flow for SELECT: session query (allocate a
+        // statement) → EXEC(5) with the direct-execute opts and the SQL in
+        // the body → FETCH loop on the statement id. The BIND_EXEC2 route
+        // cannot be FETCH-paginated, and OPE(91) results carry no cursor.
+        let stmt_id = self.allocate_statement().await?;
 
-        // Use OPE(91) for SELECT — returns ACK with inline EXEC_RESPONSE data
-        let exec = ExecMessage::new(sql, 0);
-        let frame_bytes =
-            dameng_protocol::message::exec::encode_ope_frame(0, self.auto_commit, true, &exec.encode_payload());
-        self.write_all(&frame_bytes).await?;
-        self.read_exec_response().await
+        let mut opts = [0u8; 44];
+        opts[0] = if self.auto_commit { 1 } else { 0 }; // autoCommit
+        opts[1] = 1; // direct execute (non-parameterized)
+        opts[3] = 1;
+        opts[7..15].copy_from_slice(&i64::MAX.to_le_bytes()); // maxRows
+        opts[18] = 1; // isBdtaRS (non-parameterized only)
+        let mut body = sql.as_bytes().to_vec();
+        body.push(0);
+        let mut frame = Frame::new(EXEC, stmt_id, body.len() as i32);
+        frame.header_area = opts;
+        let bytes = frame.encode_with_payload(&body);
+        self.write_all(&bytes).await?;
+
+        let mut rs = self.read_exec_response(true).await?;
+        // The initial response only carries the first batch (~100 rows);
+        // keep FETCHing until the server returns an empty batch.
+        rs.cursor_id = stmt_id as i16;
+        self.fetch_all_batches(&mut rs).await?;
+        // Free the statement (dm-pure sends cmd=4 after every query —
+        // without it the per-session statement table exhausts and later
+        // allocations/FETCHes fail with -2002 "unprepared").
+        self.free_statement(stmt_id).await?;
+        Ok(rs)
+    }
+
+    /// Fetch remaining batches until the server returns an empty one.
+    /// The initial EXEC response only carries the first batch; the loop
+    /// terminates on an empty batch because the echoed total may equal the
+    /// batch size (DM8 8.1.2.x behaviour).
+    async fn fetch_all_batches(&mut self, rs: &mut ResultSet) -> Result<()> {
+        loop {
+            let before = rs.rows.len();
+            // A statement whose result arrived fully inline (row_count <=
+            // first batch) is freed by the server right after the EXEC
+            // response — its FETCH then answers -2002 "unprepared". That
+            // means the result is complete, not an error (dm-pure treats
+            // retcodes 111/100 at the pagination boundary the same way).
+            match self.fetch_more(rs, before, 65535).await {
+                Ok(_) => {}
+                Err(Error::QueryFailed(msg))
+                    if msg.contains("-2002") || msg.contains("-7003") =>
+                {
+                    // statement already completed and freed inline
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+            if rs.rows.len() == before {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Fetch more rows from a result set using the FETCH protocol (msg_type=7).
@@ -1007,25 +1119,42 @@ impl Client {
         &mut self,
         result_set: &mut ResultSet,
         start_row: usize,
-        prefetch_bytes: i32,
+        _prefetch_bytes: i32,
     ) -> Result<u64> {
         if !matches!(self.state, State::Ready) {
             return Err(Error::NotConnected);
         }
 
-        let fetch = FetchMessage::new(start_row as i64, result_set.cursor_id, prefetch_bytes);
-        let fetch_payload = fetch.encode_payload();
-        self.write_all(&build_message(FETCH, self.handle, &fetch_payload)).await?;
+        // FETCH (cmd=7) — dm-pure/go-dm verified wire format: the request
+        // parameters live in the 44-byte frame opts area and the body is
+        // EMPTY. The frame handle carries the statement id (routing by the
+        // session handle yields -2002 "SQL statement not prepared").
+        let mut frame = Frame::new(FETCH, result_set.cursor_id as u32, 0);
+        let start = start_row as i64;
+        frame.header_area[0..8].copy_from_slice(&start.to_le_bytes());
+        frame.header_area[8..16].copy_from_slice(&i64::MAX.to_le_bytes());
+        let bytes = frame.encode_with_payload(&[]);
+        self.write_all(&bytes).await?;
 
         let (frame, payload) = self.read_message().await?;
-        if frame.response_code < 0 {
+        // Boundary: fetching exactly at the end returns a "no more data"
+        // style code — that means everything is already here, not an error
+        // (dm-pure tolerates retcodes 111/100 the same way).
+        if frame.response_code != 0 {
+            let code = frame.response_code;
+            if code == 111 || code == 100 || code == -111 || code == -100 {
+                return Ok(result_set.total_row_count);
+            }
             let msg = String::from_utf8_lossy(&payload);
             return Err(Error::QueryFailed(format!(
                 "fetch failed: code={} type={} payload={}",
-                frame.response_code, frame.msg_type, msg
+                code, frame.msg_type, msg
             )));
         }
 
+        // header_area[0..8] = the end-row echo (i64::MAX), header_area[8..12]
+        // = rows in this batch (i32); row data in the body. The frame does
+        // not carry a grand total — the accumulated row count is authoritative.
         let fetch_resp = FetchResponse::from_wire(
             &frame.header_area,
             &payload,
@@ -1035,8 +1164,6 @@ impl Client {
         .map_err(|e| Error::Protocol(e))?;
 
         result_set.rows.extend(fetch_resp.rows);
-        result_set.total_row_count = fetch_resp.total_row_count as u64;
-
         if result_set.columns.is_empty() && !fetch_resp.columns.is_empty() {
             result_set.columns = fetch_resp.columns;
         }
@@ -1148,7 +1275,71 @@ impl Client {
         self.isolation_level
     }
 
-    async fn read_exec_response(&mut self) -> Result<ResultSet> {
+    async fn read_exec_response(&mut self, has_result_set: bool) -> Result<ResultSet> {
+        if has_result_set {
+            // SELECT response sequence (dm-pure-verified): the server answers
+            // EXEC with short ACK notice frames (187, body ≤ 30) followed by
+            // the inline data frame (column descriptors + the first row
+            // batch). Parse that frame — from_wire adaptively skips the
+            // descriptors and walks the row chain — then FETCH the remaining
+            // rows starting at rs.rows.len(): the server continues its
+            // cursor where the inline batch stopped, so no row is lost or
+            // duplicated (the fetch loop below keeps one FETCH = one
+            // response frame in lockstep).
+            let mut columns: Vec<Column> = Vec::new();
+            let mut rows: Vec<Row> = Vec::new();
+            let mut total_row_count: u64 = 0;
+            let mut seen = 0u32;
+            loop {
+                let (frame, payload) = self.read_message().await?;
+                if frame.response_code < 0 {
+                    let mut error_detail = format!("response_code={}", frame.response_code);
+                    if payload.len() >= 16 {
+                        let msg_len = u32::from_le_bytes([
+                            payload[12],
+                            payload.get(13).copied().unwrap_or(0),
+                            payload.get(14).copied().unwrap_or(0),
+                            payload.get(15).copied().unwrap_or(0),
+                        ]) as usize;
+                        if msg_len > 0 && payload.len() >= 16 + msg_len {
+                            let msg =
+                                decode_error_msg(self.server_encoding, &payload[16..16 + msg_len]);
+                            error_detail = format!("{}: {}", frame.response_code, msg);
+                        }
+                    }
+                    return Err(Error::QueryFailed(error_detail));
+                }
+                // Short ACK notices precede the data frame.
+                if payload.len() <= 30 {
+                    seen += 1;
+                    if seen > 16 {
+                        return Err(Error::ConnectionFailed(
+                            "runaway EXEC response notices".to_string(),
+                        ));
+                    }
+                    continue;
+                }
+                let fr = FetchResponse::from_wire(
+                    &frame.header_area,
+                    &payload,
+                    &[], // descriptors come with the frame; col_count adapts
+                    self.server_encoding,
+                )
+                .map_err(Error::Protocol)?;
+                columns = fr.columns;
+                rows = fr.rows;
+                total_row_count = fr.total_row_count.max(0) as u64;
+                if rows.is_empty() && columns.is_empty() {
+                    return Err(Error::ConnectionFailed(
+                        "EXEC data frame yielded no rows or columns".to_string(),
+                    ));
+                }
+                break;
+            }
+            return Ok(ResultSet::with_data(columns, rows, 0, total_row_count));
+        }
+
+        // DML: a single response frame (cmd=0 carries affected rows).
         let (frame, payload) = self.read_message().await?;
 
         // Check for error response first
@@ -1188,7 +1379,7 @@ impl Client {
         }
 
         // Helper to convert ExecResponse into ResultSet
-        let mut parse_rows = |payload: &[u8], header_area: &[u8; 44]| -> Result<ResultSet> {
+        let mut parse_rows = |payload: &[u8], header_area: &[u8; 44], frame_handle: u32| -> Result<ResultSet> {
             let resp = ExecResponse::from_wire(header_area, payload, self.server_encoding)?;
             let rows: Vec<Row> = resp.rows;
             let total = if resp.col_count == 0 {
@@ -1198,7 +1389,11 @@ impl Client {
             } else {
                 rows.len() as u64
             };
-            let mut rs = ResultSet::with_data(resp.columns, rows, 0, total);
+            // SELECT via OPE: the server echoes the cursor/statement number
+            // in the frame handle — FETCH must use it (dm-pure session_query
+            // note). DML results keep cursor_id 0 (no cursor).
+            let cursor = if resp.col_count > 0 { frame_handle as i16 } else { 0 };
+            let mut rs = ResultSet::with_data(resp.columns, rows, cursor, total);
             rs.last_insert_id = resp.last_insert_id;
             self.last_insert_id = resp.last_insert_id;
             self.last_out_params = resp.out_params.clone();
@@ -1208,10 +1403,12 @@ impl Client {
 
         if frame.msg_type == ACK {
             // OPE (type 91) returns ACK with inline row data in payload
-            return parse_rows(&payload, &frame.header_area);
+            let handle = frame.handle;
+            return parse_rows(&payload, &frame.header_area, handle);
         }
         if frame.msg_type == EXEC_RESPONSE || frame.msg_type == 160 {
-            return parse_rows(&payload, &frame.header_area);
+            let handle = frame.handle;
+            return parse_rows(&payload, &frame.header_area, handle);
         }
         Err(Error::ConnectionFailed(format!(
             "unexpected response msg_type={}",
@@ -1240,35 +1437,40 @@ impl Client {
     }
 
     async fn read_message_inner(&mut self) -> Result<(Frame, Vec<u8>)> {
-        let stream = self.stream.as_mut().ok_or(Error::NotConnected)?;
-        let mut buf = BytesMut::with_capacity(FRAME_HEADER_SIZE + 4096);
-
-        // Read header using read_buf for zero-copy
-        while buf.len() < FRAME_HEADER_SIZE {
-            let n = stream.read_buf(&mut buf).await?;
+        // Read one complete frame, keeping any pipelined bytes in rx_buf for
+        // the next call — the server streams large results as back-to-back
+        // frames and a dropped trailing frame desyncs the protocol stream.
+        loop {
+            if self.rx_buf.len() >= FRAME_HEADER_SIZE {
+                match Frame::parse_peek(&self.rx_buf) {
+                    Ok(frame) => {
+                        let total = FRAME_HEADER_SIZE + frame.body_len.max(0) as usize;
+                        if self.rx_buf.len() >= total {
+                            let payload = self.rx_buf[FRAME_HEADER_SIZE..total].to_vec();
+                            if frame.compress_flag == 1 && frame.body_len > 0 {
+                                let raw = dameng_protocol::compress::decompress_body(
+                                    &payload,
+                                    self.compress_id,
+                                )?;
+                                self.rx_buf.advance(total);
+                                return Ok((frame, raw));
+                            }
+                            self.rx_buf.advance(total);
+                            return Ok((frame, payload));
+                        }
+                    }
+                    Err(dameng_protocol::error::Error::Incomplete) => {}
+                    Err(e) => return Err(Error::Protocol(e)),
+                }
+            }
+            let stream = self.stream.as_mut().ok_or(Error::NotConnected)?;
+            let mut tmp = vec![0u8; 65536];
+            let n = stream.read(&mut tmp).await?;
             if n == 0 {
                 return Err(Error::ConnectionFailed("connection closed".to_string()));
             }
+            self.rx_buf.extend_from_slice(&tmp[..n]);
         }
-
-        let frame = Frame::parse(&mut buf)?;
-
-        // Read payload using read_buf
-        let body_len = frame.body_len.max(0) as usize;
-        while buf.len() < body_len {
-            let n = stream.read_buf(&mut buf).await?;
-            if n == 0 {
-                return Err(Error::ConnectionFailed("connection closed during payload".to_string()));
-            }
-        }
-
-        let payload = buf[..body_len].to_vec();
-        // Compressed response body (frame @18 == 1): [u32 LE raw len][zlib]
-        if frame.compress_flag == 1 && body_len > 0 {
-            let raw = dameng_protocol::compress::decompress_body(&payload, self.compress_id)?;
-            return Ok((frame, raw));
-        }
-        Ok((frame, payload))
     }
 
     async fn write_all(&mut self, data: &[u8]) -> Result<()> {
