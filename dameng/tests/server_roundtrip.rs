@@ -189,8 +189,84 @@ fn smoke_insert_update_select_roundtrip() {
 #[test]
 fn cleanup_leftover_tables() {
     let Some(mut c) = gated() else { return };
-    for t in ["DM_RT_DEC", "DM_RT_TS", "DM_RT_ES", "DM_RT_NAN", "DM_RT_BLOB", "DM_RT_TXN", "DM_RT_SMOKE"] {
+    for t in ["DM_RT_DEC", "DM_RT_TS", "DM_RT_ES", "DM_RT_NAN", "DM_RT_BLOB", "DM_RT_TXN", "DM_RT_SMOKE", "DM_RT_CACHE", "DM_RT_CPAIR"] {
         let _ = c.execute(&format!("DROP TABLE {t}"));
     }
     let _ = Duration::from_secs(0); // silence unused-import lint if any
+}
+
+/// Migrated feature 1 — prepared-statement cache (official-driver pstmtPool,
+/// go-dm m.go:105-112): repeated execute_with_params on the same SQL must
+/// reuse the cached statement (one cache entry) and stay correct.
+#[test]
+fn stmt_cache_reuses_prepared_statements() {
+    let Some(mut c) = gated() else { return };
+    let _ = c.execute("DROP TABLE DM_RT_CACHE");
+    c.execute("CREATE TABLE DM_RT_CACHE (ID INT, NAME VARCHAR(20))").expect("create");
+    let sql = "INSERT INTO DM_RT_CACHE VALUES (?, ?)";
+
+    for i in 0..5 {
+        let n = c
+            .execute_with_params(sql, &[&i, &format!("name{i}")])
+            .expect("cached insert");
+        assert_eq!(n, 1);
+    }
+    assert_eq!(c.pstmt_cache_len(), 1, "identical SQL must hit one cache entry");
+
+    // A different SQL allocates its own entry; both stay addressable.
+    let n = c
+        .execute_with_params("INSERT INTO DM_RT_CACHE (ID) VALUES (?)", &[&99])
+        .expect("second sql insert");
+    assert_eq!(n, 1);
+    assert_eq!(c.pstmt_cache_len(), 2, "distinct SQL must get its own entry");
+
+    let rs = c.query("SELECT COUNT(*), MIN(NAME), MAX(ID) FROM DM_RT_CACHE").expect("verify");
+    let row = rs.first().unwrap();
+    assert_eq!(row.get_i32(0).unwrap(), 6, "all six rows must have landed");
+    assert_eq!(row.get_str(1).unwrap(), "name0");
+    assert_eq!(row.get_i32(2).unwrap(), 99);
+    let _ = c.execute("DROP TABLE DM_RT_CACHE");
+}
+
+/// Migrated feature 2 — MsgVersion min() negotiation (go-dm zq.go:2835-2836):
+/// the client offers 8 at STARTUP @38 and stores min(8, server) — 6 on the
+/// 8.1.2.x container.
+#[test]
+fn msg_version_negotiates_down() {
+    let Some(mut c) = gated() else { return };
+    assert_eq!(c.server_msg_version, 6, "8.1.2.128 must negotiate MsgVersion 6");
+}
+
+/// Migrated feature 4 — snappy/zlib message compression (go-dm f.go,
+/// a.go:63-135): a smart-compress session must connect, run DML + SELECT
+/// with large results decompressed transparently (@18 flag + zlib body).
+#[test]
+fn compressed_session_roundtrip() {
+    let host = std::env::var("DM_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let port: u16 = std::env::var("DM_PORT").unwrap_or_else(|_| "5236".into()).parse().unwrap_or(5236);
+    let user = std::env::var("DM_USER").unwrap_or_else(|_| "SYSDBA".into());
+    let pass = std::env::var("DM_PASS").unwrap_or_else(|_| "SYSDBA001".into());
+    if std::env::var("DM_TEST").is_err() {
+        eprintln!("skip: DM_TEST not set");
+        return;
+    }
+
+    let opts = dameng::ConnectOptions::new(&host, port, &user, &pass).compress_smart();
+    let mut c = dameng::Client::connect_with(&opts).expect("smart-compress connect");
+
+    let _ = c.execute("DROP TABLE DM_RT_CMP");
+    c.execute("CREATE TABLE DM_RT_CMP (ID INT, TXT VARCHAR(100))").expect("create");
+    for i in 0..50 {
+        let n = c
+            .execute_with_params("INSERT INTO DM_RT_CMP VALUES (?, ?)", &[&i, &"x".repeat(100)])
+            .expect("compressed insert");
+        assert_eq!(n, 1);
+    }
+    let rs = c
+        .query("SELECT COUNT(*), MAX(TXT) FROM DM_RT_CMP WHERE ID < 1000")
+        .expect("compressed select");
+    let row = rs.first().unwrap();
+    assert_eq!(row.get_i32(0).unwrap(), 50);
+    assert_eq!(row.get_str(1).unwrap().len(), 100);
+    let _ = c.execute("DROP TABLE DM_RT_CMP");
 }

@@ -341,9 +341,156 @@ impl ExecMessageV2 {
     }
 }
 
+/// One parameter's metadata from an EXEC(5) prepare response.
+///
+/// The server reports each ?-placeholder's inferred type; Go binds adopt
+/// the server's type/precision/scale when reported (u.go:656-663) — the
+/// Rust driver applies the same merge in the statement-cache paths.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrepareParam {
+    /// Server-assigned parameter name (the inferred type name, e.g. "INT").
+    pub name: String,
+    /// Server type code — same wire enum as bind descriptors (INT=7,
+    /// VARCHAR=2, BLOB=12 verified against DM 8.1.2.128).
+    pub type_code: i32,
+    /// Precision (BLOB/CLOB report i32::MAX).
+    pub precision: i32,
+    /// Scale.
+    pub scale: i32,
+    /// IO direction (1 = IN per observed traffic).
+    pub io: i32,
+}
+
+/// Parsed EXEC(5) prepare response.
+///
+/// Layout (verified 2026-12-14 against DM 8.1.2.128 with INT, VARCHAR,
+/// BLOB, DEC and DATETIME columns) — a flat sequence of parameter blocks,
+/// no header:
+///
+/// ```text
+/// per parameter:
+///   type_code  i32 LE
+///   precision  i32 LE
+///   scale      i32 LE
+///   io         i32 LE   (1 = IN)
+///   reserved   8 bytes
+///   pad        2 bytes
+///   name_len   u32 LE
+///   pad        2 bytes
+///   name       UTF-8, name_len bytes
+/// ```
+///
+/// The response may be truncated mid-parameter — parsing is tolerant.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PrepareMeta {
+    pub params: Vec<PrepareParam>,
+}
+
+impl PrepareMeta {
+    /// Parse the prepare-response payload. Never fails on odd tail bytes —
+    /// stops at the first incomplete parameter block.
+    pub fn from_bytes(data: &[u8]) -> Self {
+        let mut params = Vec::new();
+        let mut off = 0usize;
+        while off + 24 <= data.len() {
+            let rd =
+                |o: usize| i32::from_le_bytes(data[o..o + 4].try_into().unwrap());
+            let type_code = rd(off);
+            let precision = rd(off + 4);
+            let scale = rd(off + 8);
+            let io = rd(off + 12);
+            // 8 reserved bytes then 2 pad: name_len starts at off+26.
+            if off + 30 > data.len() {
+                break;
+            }
+            let name_len =
+                u32::from_le_bytes(data[off + 26..off + 30].try_into().unwrap()) as usize;
+            let name_start = off + 32; // 4-byte length + 2-byte pad
+            if name_len == 0 || name_start + name_len > data.len() {
+                break;
+            }
+            let name =
+                String::from_utf8_lossy(&data[name_start..name_start + name_len]).to_string();
+            params.push(PrepareParam {
+                name,
+                type_code,
+                precision,
+                scale,
+                io,
+            });
+            off = name_start + name_len;
+        }
+        Self { params }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Captured prepare response for `INSERT INTO T VALUES (?, ?)` on a
+    /// table with INT + VARCHAR(20) columns (DM 8.1.2.128, 75 bytes).
+    /// param1 = INT {7, prec 4, scale 0, io 1}; param2 = VARCHAR {2, prec 80}.
+    const TWO_PARAM_PREPARE: &[u8] = &[
+        0x07, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, b'I', b'N', b'T',
+        0x02, 0x00, 0x00, 0x00, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, b'V', b'A', b'R', b'C',
+        b'H', b'A', b'R', 0x00,
+    ];
+
+    /// Captured prepare response for a single BLOB param (37 bytes):
+    /// {type 12, prec i32::MAX, scale 0, io 1, name "BLOB"}.
+    const BLOB_PREPARE: &[u8] = &[
+        0x0c, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0x7f, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, b'B', b'L', b'O', b'B',
+        0x00,
+    ];
+
+    #[test]
+    fn test_prepare_meta_two_params() {
+        let meta = PrepareMeta::from_bytes(TWO_PARAM_PREPARE);
+        assert_eq!(meta.params.len(), 2);
+        assert_eq!(meta.params[0].name, "INT");
+        assert_eq!(meta.params[0].type_code, 7);
+        assert_eq!(meta.params[0].precision, 4);
+        assert_eq!(meta.params[0].scale, 0);
+        assert_eq!(meta.params[0].io, 1);
+        assert_eq!(meta.params[1].name, "VARCHAR");
+        assert_eq!(meta.params[1].type_code, 2);
+        assert_eq!(meta.params[1].precision, 80);
+    }
+
+    #[test]
+    fn test_prepare_meta_blob_param() {
+        let meta = PrepareMeta::from_bytes(BLOB_PREPARE);
+        assert_eq!(meta.params.len(), 1);
+        assert_eq!(meta.params[0].name, "BLOB");
+        assert_eq!(meta.params[0].type_code, 12);
+        assert_eq!(meta.params[0].precision, i32::MAX);
+        assert_eq!(meta.params[0].io, 1);
+    }
+
+    #[test]
+    fn test_prepare_meta_short_payload() {
+        let meta = PrepareMeta::from_bytes(&[0u8; 10]);
+        assert!(meta.params.is_empty());
+        let meta = PrepareMeta::from_bytes(&[]);
+        assert!(meta.params.is_empty());
+    }
+
+    #[test]
+    fn test_prepare_meta_empty_names_skipped() {
+        // zero name length terminates parsing without looping
+        let mut data = vec![0u8; 26];
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&[0u8; 40]);
+        let meta = PrepareMeta::from_bytes(&data);
+        assert!(meta.params.is_empty());
+    }
 
     // --- ExecMessage (simple) tests ---
 

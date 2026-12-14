@@ -274,6 +274,20 @@ pub struct Client {
     /// Set by pool release when the connection was returned with an open
     /// transaction; Pool::get() rolls back + restores auto-commit on checkout.
     pub(crate) needs_reset: bool,
+    /// Requested compression mode (sent at STARTUP @24).
+    pub(crate) compress_mode: dameng_protocol::compress::CompressMode,
+    /// Body compression algorithm for writes (reads follow the frame @18 flag).
+    pub(crate) compress_id: dameng_protocol::compress::CompressId,
+    /// SSL client-certificate path (ConnectOptions.ssl_path).
+    pub(crate) ssl_path: Option<String>,
+    /// SSL private-key password (ConnectOptions.ssl_pwd).
+    pub(crate) ssl_pwd: Option<String>,
+    /// Prepared-statement cache: SQL → allocated statement id
+    /// (official-driver pstmtPool model, go-dm m.go:105-112, u.go:538-616).
+    pub(crate) pstmt_cache:
+        std::collections::HashMap<String, (u32, dameng_protocol::message::exec::PrepareMeta)>,
+    /// LRU order for [`Client::pstmt_cache`] (front = least recent).
+    pub(crate) pstmt_order: std::collections::VecDeque<String>,
 }
 
 impl Client {
@@ -298,28 +312,40 @@ impl Client {
             in_trx: false,
             needs_reset: false,
             read_timeout: std::time::Duration::from_secs(30),
+            compress_mode: dameng_protocol::compress::CompressMode::Off,
+            compress_id: dameng_protocol::compress::CompressId::Zlib,
+            ssl_path: None,
+            ssl_pwd: None,
+            pstmt_cache: std::collections::HashMap::new(),
+            pstmt_order: std::collections::VecDeque::new(),
         }
     }
 
     pub async fn connect(&mut self, username: &str, password: &str) -> Result<()> {
-        self.connect_stream(false).await?;
+        self.connect_stream(false, username).await?;
         self.authenticate(username, password).await
     }
 
     /// Connect with SSL/TLS.
     pub async fn connect_ssl(&mut self, username: &str, password: &str) -> Result<()> {
-        self.connect_stream(true).await?;
+        self.connect_stream(true, username).await?;
         self.authenticate(username, password).await
     }
 
     /// Establish the underlying TCP or TLS stream.
-    async fn connect_stream(&mut self, use_ssl: bool) -> Result<()> {
+    async fn connect_stream(&mut self, use_ssl: bool, username: &str) -> Result<()> {
         let addr = format!("{}:{}", self.host, self.port);
         let stream = TcpStream::connect(&addr).await?;
         stream.set_nodelay(true)?;
 
         if use_ssl {
-            let native_connector = native_tls::TlsConnector::new()
+            let mut builder = native_tls::TlsConnector::builder();
+            if let Some(path) = &self.ssl_path {
+                let identity = Self::load_ssl_identity(path, username, &self.ssl_pwd)?;
+                builder.identity(identity);
+            }
+            let native_connector = builder
+                .build()
                 .map_err(|e| Error::ConnectionFailed(format!("TLS init failed: {}", e)))?;
             let connector = TlsConnector::from(native_connector);
             let tls_stream = connector
@@ -331,6 +357,40 @@ impl Client {
             self.stream = Some(Stream::Tcp(stream));
         }
         Ok(())
+    }
+
+    /// Load a client identity for SSL per the DM path convention
+    /// (Go zzi.go:30-37): `<ssl_path>/<user>/client-cert.pem` +
+    /// `client-key.pem`, falling back to `<ssl_path>/client-cert.pem` +
+    /// `client-key.pem` when the per-user directory is absent. A `.p12` /
+    /// `.pfx` file path is loaded directly as a PKCS#12 identity (password
+    /// from `ssl_pwd`).
+    fn load_ssl_identity(
+        path: &str,
+        user: &str,
+        pwd: &Option<String>,
+    ) -> Result<native_tls::Identity> {
+        let lower = path.to_lowercase();
+        if lower.ends_with(".p12") || lower.ends_with(".pfx") {
+            let der = std::fs::read(path)
+                .map_err(|e| Error::ConnectionFailed(format!("read {path}: {e}")))?;
+            let pass = pwd.clone().unwrap_or_default();
+            return native_tls::Identity::from_pkcs12(&der, &pass)
+                .map_err(|e| Error::ConnectionFailed(format!("load PKCS#12 identity: {e}")));
+        }
+        let base = std::path::Path::new(path);
+        let per_user = base.join(user);
+        let dir = if per_user.is_dir() { per_user.as_path() } else { base };
+        let cert_pem = std::fs::read(dir.join("client-cert.pem"))
+            .map_err(|e| Error::ConnectionFailed(format!("read client-cert.pem: {e}")))?;
+        let key_pem = std::fs::read(dir.join("client-key.pem"))
+            .map_err(|e| Error::ConnectionFailed(format!("read client-key.pem: {e}")))?;
+        let cert_der = pem_to_der(&cert_pem, "CERTIFICATE")?;
+        let key_der = pem_to_der(&key_pem, "PRIVATE KEY")
+            .or_else(|_| pem_to_der(&key_pem, "RSA PRIVATE KEY"))
+            .or_else(|_| pem_to_der(&key_pem, "EC PRIVATE KEY"))?;
+        native_tls::Identity::from_pkcs8(&cert_der, &key_der)
+            .map_err(|e| Error::ConnectionFailed(format!("load client identity: {e}")))
     }
 
     /// Complete the authentication handshake after stream is established.
@@ -359,6 +419,9 @@ impl Client {
         let mut client = Self::new(&opts.host, opts.port);
         client.auto_commit = opts.auto_commit;
         client.isolation_level = opts.isolation_level;
+        client.compress_mode = opts.compress;
+        client.ssl_path = opts.ssl_path.clone();
+        client.ssl_pwd = opts.ssl_pwd.clone();
 
         if opts.ssl {
             client.connect_ssl(&opts.username, &opts.password).await?;
@@ -378,8 +441,7 @@ impl Client {
 
     async fn send_startup(&mut self) -> Result<()> {
         let msg = StartupMessage::new();
-        let payload = msg.encode_payload();
-        let frame_data = build_message(STARTUP, 0, &payload);
+        let frame_data = msg.encode_frame(self.compress_mode);
         self.write_all(&frame_data).await?;
         Ok(())
     }
@@ -450,8 +512,101 @@ impl Client {
                 frame.response_code
             )));
         }
-        StatementAllocateMessage::parse_response(&resp_payload)
+        StatementAllocateMessage::parse_response(frame.handle, &resp_payload)
             .map_err(|e| Error::Protocol(e))
+    }
+
+    /// Prepared-statement cache capacity (LRU).
+    const PSTMT_CACHE_CAP: usize = 128;
+
+    /// Number of cached prepared statements.
+    pub fn pstmt_cache_len(&self) -> usize {
+        self.pstmt_cache.len()
+    }
+
+    /// Merge server-reported parameter types into caller descriptors
+    /// (Go u.go:656-663): when the prepare response reports a definite
+    /// type (non-UNKNOWN), the server's type/precision/scale win. This is
+    /// what makes e.g. a `Vec<u8>` bind against a BLOB column carry the
+    /// server's BLOB(12) descriptor instead of VARBINARY(18).
+    fn merge_server_params(
+        mut params: Vec<dameng_protocol::message::BindParam>,
+        meta: &dameng_protocol::message::exec::PrepareMeta,
+    ) -> Vec<dameng_protocol::message::BindParam> {
+        for (i, p) in params.iter_mut().enumerate() {
+            if let Some(sp) = meta.params.get(i) {
+                if sp.type_code != 0 {
+                    p.type_code = sp.type_code;
+                    p.precision = sp.precision;
+                    p.scale = sp.scale;
+                }
+            }
+        }
+        params
+    }
+
+    /// Acquire a prepared statement id for `sql`.
+    ///
+    /// Official-driver pstmtPool model (go-dm m.go:105-112, u.go:538-616):
+    /// a cache hit returns the cached id with zero round trips; a miss
+    /// allocates a statement (msg 3 → id in the response frame's handle
+    /// field), prepares it (EXEC 5 bound to that id — the response carries
+    /// the server's parameter metadata), caches it, and frees the LRU
+    /// victim server-side on eviction. Cross-bind verified: ids stay
+    /// addressable after newer statements are allocated.
+    async fn acquire_prepared(&mut self, sql: &str) -> Result<(u32, dameng_protocol::message::exec::PrepareMeta)> {
+        if let Some(&(stmt_id, ref meta)) = self.pstmt_cache.get(sql) {
+            // LRU touch
+            if let Some(pos) = self.pstmt_order.iter().position(|k| k == sql) {
+                if let Some(key) = self.pstmt_order.remove(pos) {
+                    self.pstmt_order.push_back(key);
+                }
+            }
+            return Ok((stmt_id, meta.clone()));
+        }
+
+        // Allocate: msg 3 — the server assigns the id in the response
+        // frame's handle field (increments per allocation).
+        self.write_all(&Frame::new(READY, 0, 0).encode()).await?;
+        let (alloc_frame, alloc_payload) = self.read_message().await?;
+        if alloc_frame.response_code < 0 {
+            return Err(Error::ConnectionFailed(format!(
+                "allocate statement failed: code={}",
+                alloc_frame.response_code
+            )));
+        }
+        let stmt_id = StatementAllocateMessage::parse_response(alloc_frame.handle, &alloc_payload)
+            .map_err(|e| Error::Protocol(e))?;
+
+        // Prepare: EXEC(5) bound to the allocated id.
+        let exec = ExecMessage::new(sql, 0);
+        self.write_all(&build_message(EXEC, stmt_id, &exec.encode_payload())).await?;
+        let (exec_frame, exec_payload) = self.read_message().await?;
+        if exec_frame.response_code < 0 {
+            return Err(Error::QueryFailed(format!(
+                "prepare failed: code={} payload={}",
+                exec_frame.response_code,
+                String::from_utf8_lossy(&exec_payload)
+            )));
+        }
+        let meta = dameng_protocol::message::exec::PrepareMeta::from_bytes(&exec_payload);
+
+        // Cache with LRU eviction (free the victim server-side, best effort).
+        while self.pstmt_cache.len() >= Self::PSTMT_CACHE_CAP {
+            match self.pstmt_order.pop_front() {
+                Some(old_key) => {
+                    if let Some((old_id, _)) = self.pstmt_cache.remove(&old_key) {
+                        let _ = self.free_statement(old_id).await;
+                    }
+                }
+                None => break,
+            }
+        }
+        self.pstmt_cache
+            .insert(sql.to_string(), (stmt_id, meta.clone()));
+        self.pstmt_order.push_back(sql.to_string());
+
+        Ok((stmt_id, meta))
     }
 
     /// Free a statement handle.
@@ -461,7 +616,7 @@ impl Client {
         }
         let free = StatementFreeMessage::new(stmt_id);
         let payload = free.encode_payload();
-        self.write_all(&build_message(STATEMENT_FREE, 0, &payload)).await?;
+        self.write_all(&build_message(STATEMENT_FREE, stmt_id, &payload)).await?;
         let (frame, _) = self.read_message().await?;
         if frame.response_code < 0 {
             return Err(Error::ConnectionFailed(format!(
@@ -567,26 +722,13 @@ impl Client {
             return self.execute(sql).await;
         }
 
-        let stmt_id = self.handle;
+        let (stmt_id, meta) = self.acquire_prepared(sql).await?;
 
-        self.write_all(&Frame::new(READY, 0, 0).encode()).await?;
-        self.read_message().await?;
+        let params = Self::merge_server_params(params.to_vec(), &meta);
+        self.stream_lob_params(stmt_id, &params).await?;
 
-        let exec = ExecMessage::new(sql, 0);
-        self.write_all(&build_message(EXEC, stmt_id, &exec.encode_payload())).await?;
-        let (exec_frame, exec_payload) = self.read_message().await?;
-        if exec_frame.response_code < 0 {
-            let msg = String::from_utf8_lossy(&exec_payload);
-            return Err(Error::QueryFailed(format!(
-                "prepare failed: code={} type={} payload={}",
-                exec_frame.response_code, exec_frame.msg_type, msg
-            )));
-        }
-
-        self.stream_lob_params(stmt_id, params).await?;
-
-        let bind_params = self.clear_off_row_placeholders(params);
-        let bind_exec2 = BindExec2Message::new(false, false, bind_params);
+        let bind_params = self.clear_off_row_placeholders(&params);
+        let bind_exec2 = BindExec2Message::new(self.auto_commit, false, bind_params);
         self.write_all(&bind_exec2.encode_frame(stmt_id)).await?;
 
         let rs = self.read_exec_response().await?;
@@ -615,23 +757,13 @@ impl Client {
             return Err(Error::NotConnected);
         }
 
-        let stmt_id = self.handle;
-        self.write_all(&Frame::new(READY, 0, 0).encode()).await?;
-        self.read_message().await?;
-
-        // Prepare once (EXEC type 5) — the server infers parameter types.
-        let exec = ExecMessage::new(sql, 0);
-        self.write_all(&build_message(EXEC, stmt_id, &exec.encode_payload())).await?;
-        let (exec_frame, exec_payload) = self.read_message().await?;
-        if exec_frame.response_code < 0 {
-            return Err(Error::QueryFailed(format!(
-                "prepare failed: code={} payload={}",
-                exec_frame.response_code,
-                String::from_utf8_lossy(&exec_payload)
-            )));
-        }
+        let (stmt_id, meta) = self.acquire_prepared(sql).await?;
 
         // One BIND_EXEC2 with batchCount = rows.len(); descriptors from row 0.
+        let rows: Vec<Vec<dameng_protocol::message::BindParam>> = rows
+            .into_iter()
+            .map(|row| Self::merge_server_params(row, &meta))
+            .collect();
         let mut msg = BindExec2Message::new(self.auto_commit, false, Vec::new());
         msg.batch_rows = rows;
         self.write_all(&msg.encode_frame(stmt_id)).await?;
@@ -660,25 +792,12 @@ impl Client {
             return self.query(sql).await;
         }
 
-        let stmt_id = self.handle;
+        let (stmt_id, meta) = self.acquire_prepared(sql).await?;
 
-        self.write_all(&Frame::new(READY, 0, 0).encode()).await?;
-        self.read_message().await?;
+        let params = Self::merge_server_params(params.to_vec(), &meta);
+        self.stream_lob_params(stmt_id, &params).await?;
 
-        let exec = ExecMessage::new(sql, 0);
-        self.write_all(&build_message(EXEC, stmt_id, &exec.encode_payload())).await?;
-        let (exec_frame, exec_payload) = self.read_message().await?;
-        if exec_frame.response_code < 0 {
-            let msg = String::from_utf8_lossy(&exec_payload);
-            return Err(Error::QueryFailed(format!(
-                "prepare failed: code={} type={} payload={}",
-                exec_frame.response_code, exec_frame.msg_type, msg
-            )));
-        }
-
-        self.stream_lob_params(stmt_id, params).await?;
-
-        let bind_params = self.clear_off_row_placeholders(params);
+        let bind_params = self.clear_off_row_placeholders(&params);
         let bind_exec2 = BindExec2Message::new(self.auto_commit, true, bind_params);
         self.write_all(&build_message(BIND_EXEC2, stmt_id, &bind_exec2.encode_payload())).await?;
 
@@ -1119,11 +1238,45 @@ impl Client {
         }
 
         let payload = buf[..body_len].to_vec();
+        // Compressed response body (frame @18 == 1): [u32 LE raw len][zlib]
+        if frame.compress_flag == 1 && body_len > 0 {
+            let raw = dameng_protocol::compress::decompress_body(&payload, self.compress_id)?;
+            return Ok((frame, raw));
+        }
         Ok((frame, payload))
     }
 
     async fn write_all(&mut self, data: &[u8]) -> Result<()> {
         let stream = self.stream.as_mut().ok_or(Error::NotConnected)?;
+
+        // Per-frame compression (Go a.go:63-135): decided by the negotiated
+        // mode + message type + body size; compressed frames set @18 = 1 and
+        // carry [u32 LE raw length][zlib].
+        if data.len() > FRAME_HEADER_SIZE {
+            let msg_type = data[4];
+            let body_len = data.len() - FRAME_HEADER_SIZE;
+            if dameng_protocol::compress::should_compress(self.compress_mode, msg_type, body_len)
+                && data[18] == 0
+            {
+                let mut frame = data.to_vec();
+                let compressed = dameng_protocol::compress::compress_body(
+                    &data[FRAME_HEADER_SIZE..],
+                    self.compress_id,
+                )?;
+                frame.truncate(FRAME_HEADER_SIZE);
+                frame.extend_from_slice(&compressed);
+                frame[6..10].copy_from_slice(&(compressed.len() as i32).to_le_bytes());
+                frame[18] = 1;
+                let mut cs = 0u8;
+                for b in &frame[0..19] {
+                    cs ^= b;
+                }
+                frame[19] = cs;
+                stream.write_all(&frame).await?;
+                return Ok(());
+            }
+        }
+
         stream.write_all(data).await?;
         Ok(())
     }
@@ -1301,6 +1454,62 @@ pub(crate) fn build_message(msg_type: u8, handle: u32, payload: &[u8]) -> Vec<u8
     let mut result = frame.encode().to_vec();
     result.extend_from_slice(payload);
     result
+}
+
+/// Extract DER bytes from a PEM block (base64 body between the BEGIN/END
+/// markers of `label`).
+fn pem_to_der(pem: &[u8], label: &str) -> Result<Vec<u8>> {
+    let text = String::from_utf8_lossy(pem);
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let start = text
+        .find(&begin)
+        .ok_or_else(|| Error::ConnectionFailed(format!("PEM missing {begin}")))?
+        + begin.len();
+    let stop = text[start..]
+        .find(&end)
+        .ok_or_else(|| Error::ConnectionFailed(format!("PEM missing {end}")))?
+        + start;
+    let b64: String = text[start..stop].chars().filter(|c| !c.is_whitespace()).collect();
+    base64_decode(&b64)
+}
+
+/// Minimal standard-alphabet base64 decoder (PEM bodies).
+fn base64_decode(s: &str) -> Result<Vec<u8>> {
+    fn val(c: u8) -> Result<u32> {
+        match c {
+            b'A'..=b'Z' => Ok((c - b'A') as u32),
+            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(Error::DecodeError("invalid base64 character".into())),
+        }
+    }
+    let bytes: Vec<u8> = s.bytes().filter(|b| *b != b'=').collect();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks(4) {
+        let mut acc = 0u32;
+        for (i, b) in chunk.iter().enumerate() {
+            acc |= val(*b)? << (18 - 6 * i);
+        }
+        match chunk.len() {
+            4 => {
+                out.push((acc >> 16) as u8);
+                out.push((acc >> 8) as u8);
+                out.push(acc as u8);
+            }
+            3 => {
+                out.push((acc >> 10) as u8);
+                out.push((acc >> 2) as u8);
+            }
+            2 => {
+                out.push((acc >> 4) as u8);
+            }
+            _ => return Err(Error::DecodeError("truncated base64".into())),
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

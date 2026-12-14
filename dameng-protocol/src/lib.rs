@@ -3,6 +3,7 @@
 //! This crate implements the binary wire protocol used to communicate
 //! with Dameng database servers, based on reverse-engineered protocol captures.
 
+pub mod compress;
 pub mod error;
 pub mod frame;
 pub mod message;

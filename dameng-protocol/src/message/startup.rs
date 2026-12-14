@@ -60,6 +60,37 @@ impl StartupMessage {
 
         buf
     }
+
+    /// Encode the complete STARTUP frame with negotiation fields in the
+    /// header reserved area (official Go layout, zq.go:2738-2767):
+    /// - @24 (i32 LE): compress mode request (0=off, 1=always, 2=smart) —
+    ///   omitted when off, keeping legacy zero bytes.
+    /// - @35 (byte): login-certificate flag — MUST stay 0 (a nonzero value
+    ///   makes the server return an unauthenticated empty-user session).
+    /// - @38 (u16 LE): offered protocol version, always 8. The server
+    ///   negotiates `min(8, server_max)` and returns it at response @48
+    ///   (verified: an 8.1.2.128 server answers 6 and keeps authenticating
+    ///   normally; writing 8 at @35 instead breaks authentication —
+    ///   empirically isolated 2026-12-14 via wire capture).
+    ///
+    /// The STARTUP message itself is never compressed (a.go:65).
+    pub fn encode_frame(&self, compress_mode: crate::compress::CompressMode) -> Vec<u8> {
+        let payload = self.encode_payload();
+        let mut frame = vec![0u8; crate::frame::FRAME_HEADER_SIZE + payload.len()];
+        frame[4] = crate::message::STARTUP;
+        frame[6..10].copy_from_slice(&(payload.len() as i32).to_le_bytes());
+        if compress_mode != crate::compress::CompressMode::Off {
+            frame[24..28].copy_from_slice(&(compress_mode as i32).to_le_bytes());
+        }
+        frame[38..40].copy_from_slice(&8u16.to_le_bytes());
+        let mut cs = 0u8;
+        for b in &frame[0..19] {
+            cs ^= b;
+        }
+        frame[19] = cs;
+        frame[crate::frame::FRAME_HEADER_SIZE..].copy_from_slice(&payload);
+        frame
+    }
 }
 
 /// Server->Client STARTUP_RESPONSE message (type 228 for success, type 187 for error).

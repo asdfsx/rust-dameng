@@ -35,6 +35,16 @@ pub struct ConnectOptions {
     pub auto_commit: bool,
     /// Transaction isolation level (default: ReadCommitted).
     pub isolation_level: IsolationLevel,
+    /// SSL client-certificate directory (dmPython `ssl_path` semantics:
+    /// `<dir>/<user>/client-cert.pem` + `client-key.pem`, Go zzi.go:30-37;
+    /// a `.p12`/`.pfx` file path is also accepted).
+    pub ssl_path: Option<String>,
+    /// SSL private-key password (for encrypted key PEMs — key decryption
+    /// requires PKCS#12; plain PEM keys ignore this).
+    pub ssl_pwd: Option<String>,
+    /// Message-body compression negotiation (STARTUP @24; dmPython
+    /// `compress_msg`, Go `compress` connection option). Default off.
+    pub compress: dameng_protocol::compress::CompressMode,
 }
 
 impl ConnectOptions {
@@ -53,6 +63,9 @@ impl ConnectOptions {
             connect_timeout: None,
             auto_commit: true,
             isolation_level: IsolationLevel::ReadCommitted,
+            ssl_path: None,
+            ssl_pwd: None,
+            compress: dameng_protocol::compress::CompressMode::Off,
         }
     }
 
@@ -60,6 +73,22 @@ impl ConnectOptions {
     pub fn charset(mut self, charset: &str) -> Self {
         self.charset = Some(charset.to_string());
         self
+    }
+
+    /// Set the message-body compression mode.
+    pub fn compress(mut self, mode: dameng_protocol::compress::CompressMode) -> Self {
+        self.compress = mode;
+        self
+    }
+
+    /// Smart compression (bodies > 8192 bytes only).
+    pub fn compress_smart(self) -> Self {
+        self.compress(dameng_protocol::compress::CompressMode::Smart)
+    }
+
+    /// Always-on compression (every body except STARTUP).
+    pub fn compress_always(self) -> Self {
+        self.compress(dameng_protocol::compress::CompressMode::Always)
     }
 
     /// Set the database schema.
@@ -204,6 +233,23 @@ impl ConnectOptions {
         }
         if let Some(ssl_str) = query_params.get("ssl") {
             opts.ssl = ssl_str == "true";
+        }
+        if let Some(sp) = query_params.get("ssl_path") {
+            opts.ssl_path = Some(sp.clone());
+        }
+        if let Some(sp) = query_params.get("ssl_pwd") {
+            opts.ssl_pwd = Some(sp.clone());
+        }
+        if let Some(cm) = query_params.get("compress") {
+            match cm.as_str() {
+                "1" | "always" | "true" => {
+                    opts.compress = dameng_protocol::compress::CompressMode::Always;
+                }
+                "2" | "smart" => {
+                    opts.compress = dameng_protocol::compress::CompressMode::Smart;
+                }
+                _ => opts.compress = dameng_protocol::compress::CompressMode::Off,
+            }
         }
         if let Some(mrs) = query_params.get("max_row_size") {
             if let Ok(mrs) = mrs.parse::<i32>() {

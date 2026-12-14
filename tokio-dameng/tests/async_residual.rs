@@ -162,3 +162,83 @@ fn async_smoke_query_roundtrip() {
         assert_eq!(rs.first().unwrap().get_i32(0).unwrap(), 1);
     });
 }
+
+/// Migrated feature 1 — prepared-statement cache (go-dm m.go:105-112,
+/// u.go:538-616): repeated execute_with_params on the same SQL must reuse
+/// the cached statement and stay correct; distinct SQLs get distinct
+/// entries; cross-statement binds remain addressable.
+#[test]
+fn async_stmt_cache_reuses_prepared_statements() {
+    let Some(rt) = gated_rt() else { return };
+    rt.block_on(async move {
+        let mut c = connect().await.expect("connect");
+        let _ = c.execute("DROP TABLE DM_RT_ACACHE").await;
+        c.execute("CREATE TABLE DM_RT_ACACHE (ID INT, NAME VARCHAR(20))")
+            .await
+            .expect("create");
+        let sql = "INSERT INTO DM_RT_ACACHE VALUES (?, ?)";
+
+        for i in 0..5 {
+            let n = c
+                .execute_with_params(sql, &[&i, &format!("name{i}")])
+                .await
+                .expect("cached insert");
+            assert_eq!(n, 1);
+        }
+        assert_eq!(c.pstmt_cache_len(), 1, "identical SQL must hit one cache entry");
+
+        let n = c
+            .execute_with_params("INSERT INTO DM_RT_ACACHE (ID) VALUES (?)", &[&99])
+            .await
+            .expect("second sql insert");
+        assert_eq!(n, 1);
+        assert_eq!(c.pstmt_cache_len(), 2, "distinct SQL must get its own entry");
+
+        let rs = c
+            .query("SELECT COUNT(*), MIN(NAME), MAX(ID) FROM DM_RT_ACACHE")
+            .await
+            .expect("verify");
+        let row = rs.first().unwrap();
+        assert_eq!(row.get_i32(0).unwrap(), 6);
+        assert_eq!(row.get_str(1).unwrap(), "name0");
+        assert_eq!(row.get_i32(2).unwrap(), 99);
+        let _ = c.execute("DROP TABLE DM_RT_ACACHE").await;
+    });
+}
+
+/// Migrated feature 4 — compression (go-dm f.go, a.go:63-135): a
+/// smart-compress session must connect and round-trip DML + SELECT with
+/// large compressed responses decoded transparently.
+#[test]
+fn async_compressed_session_roundtrip() {
+    let Some(rt) = gated_rt() else { return };
+    rt.block_on(async move {
+        let host = env("DM_HOST", "127.0.0.1");
+        let port = env("DM_PORT", "5236").parse().unwrap_or(5236);
+        let opts = tokio_dameng::ConnectOptions::new(&host, port, &env("DM_USER", "SYSDBA"), &env("DM_PASS", "SYSDBA001"))
+            .compress_smart();
+        let mut c = tokio_dameng::Client::connect_with(&opts)
+            .await
+            .expect("smart-compress connect");
+
+        let _ = c.execute("DROP TABLE DM_RT_ACMP").await;
+        c.execute("CREATE TABLE DM_RT_ACMP (ID INT, TXT VARCHAR(100))")
+            .await
+            .expect("create");
+        for i in 0..50 {
+            let n = c
+                .execute_with_params("INSERT INTO DM_RT_ACMP VALUES (?, ?)", &[&i, &"x".repeat(100)])
+                .await
+                .expect("compressed insert");
+            assert_eq!(n, 1);
+        }
+        let rs = c
+            .query("SELECT COUNT(*), MAX(TXT) FROM DM_RT_ACMP WHERE ID < 1000")
+            .await
+            .expect("compressed select");
+        let row = rs.first().unwrap();
+        assert_eq!(row.get_i32(0).unwrap(), 50);
+        assert_eq!(row.get_str(1).unwrap().len(), 100);
+        let _ = c.execute("DROP TABLE DM_RT_ACMP").await;
+    });
+}

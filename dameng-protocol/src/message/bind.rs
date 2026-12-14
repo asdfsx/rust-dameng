@@ -372,7 +372,8 @@ impl BindExec2Message {
 /// Allocates a new statement handle from the server.
 /// Payload: 1 byte (readBaseColName flag, 1 = include base column names).
 ///
-/// Response: statement ID at offset 20 of the response payload (u32 LE).
+/// Response: the assigned statement id in the RESPONSE FRAME's handle
+/// field (header bytes 0-4) — see [`StatementAllocateMessage::parse_response`].
 #[derive(Debug, Clone)]
 pub struct StatementAllocateMessage {
     /// Whether to include base column names in responses.
@@ -394,22 +395,19 @@ impl StatementAllocateMessage {
         buf
     }
 
-    /// Parse the statement ID from the response payload.
+    /// Parse the statement ID from the allocate (msg 3) response.
     ///
-    /// The statement ID is a u32 LE at payload offset 20 (per this message's
-    /// documented contract; the API is currently unused by the driver — the
-    /// working flows operate on session handle 0).
-    pub fn parse_response(payload: &[u8]) -> Result<u32> {
-        if payload.len() < 24 {
-            return Err(crate::error::Error::Incomplete);
-        }
-        let stmt_id = u32::from_le_bytes([
-            payload[20],
-            payload[21],
-            payload[22],
-            payload[23],
-        ]);
-        Ok(stmt_id)
+    /// Empirically verified against a DM 8.1.2.128 server: the server
+    /// assigns each allocation a statement id and returns it in the
+    /// RESPONSE FRAME's handle field (header bytes 0-4), not in the
+    /// payload — the 28-byte payload holds a zero block plus a status
+    /// text (e.g. "执行成功"). Ids increment per allocation within the
+    /// session (0, 1, 2, ...) and remain valid for prepare/bind/free
+    /// after newer statements have been allocated (cross-bind verified).
+    ///
+    /// `frame_handle` is the response frame's handle field (u32 LE).
+    pub fn parse_response(frame_handle: u32, _payload: &[u8]) -> Result<u32> {
+        Ok(frame_handle)
     }
 }
 
@@ -658,25 +656,13 @@ mod tests {
     }
 
     #[test]
-    fn test_statement_allocate_parse_response() {
-        let mut data = vec![0u8; 32];
-        // Statement ID at offset 20
-        let stmt_id: u32 = 0x12345678;
-        data[20..24].copy_from_slice(&stmt_id.to_le_bytes());
-        assert_eq!(StatementAllocateMessage::parse_response(&data).unwrap(), stmt_id);
-    }
-
-    #[test]
-    fn test_statement_allocate_parse_response_incomplete() {
-        let data = vec![0u8; 16];
-        let result = StatementAllocateMessage::parse_response(&data);
-        assert!(matches!(result, Err(crate::error::Error::Incomplete)));
-    }
-
-    #[test]
-    fn test_statement_allocate_parse_zero_id() {
-        let data = vec![0u8; 32];
-        assert_eq!(StatementAllocateMessage::parse_response(&data).unwrap(), 0);
+    fn test_statement_allocate_parse_response_uses_frame_handle() {
+        // Verified contract: the statement id lives in the RESPONSE FRAME's
+        // handle field; the 28-byte payload carries only a zero block and a
+        // status text. parse_response mirrors that handle back.
+        let data = vec![0u8; 28];
+        assert_eq!(StatementAllocateMessage::parse_response(7, &data).unwrap(), 7);
+        assert_eq!(StatementAllocateMessage::parse_response(0, &data).unwrap(), 0);
     }
 
     // --- StatementFreeMessage tests ---
