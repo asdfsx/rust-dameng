@@ -104,6 +104,13 @@ impl ConnectOptions {
         self
     }
 
+    /// Enable encrypted login (loginEncrypt=1): DH + DES-CFB credential
+    /// encryption. EXPERIMENTAL — verified against DM 8.1.2.128.
+    pub fn login_encrypt(mut self, on: bool) -> Self {
+        self.login_encrypt = on;
+        self
+    }
+
     /// Set the database schema.
     pub fn schema(mut self, schema: &str) -> Self {
         self.schema = Some(schema.to_string());

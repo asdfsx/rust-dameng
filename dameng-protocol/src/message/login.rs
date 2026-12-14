@@ -125,10 +125,13 @@ impl LoginMessage {
         let frame = self.encode_frame(&[], IsolationLevel::ReadCommitted, 480);
         let mut out = frame[..FRAME_HEADER_SIZE].to_vec();
         out[6..10].copy_from_slice(&(payload.len() as i32).to_le_bytes());
-        // Official encrypted-login header: @24 iso=5, @28 locale=-1,
-        // @40 rwSeparate=0, @41 NewLobFlag=1 (wire-verified).
-        out[24..28].copy_from_slice(&5i32.to_le_bytes());
-        out[28..32].copy_from_slice(&(-1i32).to_le_bytes());
+        // Official encrypted-login header (wire capture, go-dm 8.1.5.88):
+        // @20 clientType = 5 (newClientType, response @46 byte == 1),
+        // @24 iso = -1 (server default), @28 locale = 0,
+        // @40 rwSeparate = 0, @41 NewLobFlag = 1, @42 osAuthType = 0.
+        out[20..24].copy_from_slice(&5i32.to_le_bytes());
+        out[24..28].copy_from_slice(&(-1i32).to_le_bytes());
+        out[28..32].copy_from_slice(&0i32.to_le_bytes());
         out[40] = 0;
         out[41] = 1;
         out[42] = 0;
