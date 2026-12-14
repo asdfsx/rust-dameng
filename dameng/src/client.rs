@@ -455,12 +455,12 @@ impl Client {
         self.db_timezone = login_resp.db_timezone;
         // Save connection handle (session_id) for subsequent protocol messages
         self.handle = login_resp.session_id;
-        if !login_resp.username.is_empty() {
-            self.state = State::Ready;
-            Ok(())
-        } else {
-            Err(Error::AuthFailed(format!("login failed for {}", username)))
-        }
+        // Success = non-negative response_code (checked in
+        // read_login_response). The LOGIN_RESPONSE echoes the authenticated
+        // username only for plaintext logins; encrypted-login responses
+        // omit it, so username presence must NOT decide the verdict.
+        self.state = State::Ready;
+        Ok(())
     }
 
     /// Connect using a ConnectOptions configuration struct.
@@ -571,6 +571,30 @@ impl Client {
             return Err(Error::ConnectionFailed(format!(
                 "expected LOGIN_RESPONSE got msg_type={}",
                 frame.msg_type
+            )));
+        }
+        // Server-side auth verdict: negative response_code = rejected
+        // (e.g. -2501 wrong user/password). The error payload carries an
+        // i32 length + encoded message, same layout as query errors.
+        if frame.response_code < 0 {
+            let msg_len = u32::from_le_bytes([
+                payload.get(12).copied().unwrap_or(0),
+                payload.get(13).copied().unwrap_or(0),
+                payload.get(14).copied().unwrap_or(0),
+                payload.get(15).copied().unwrap_or(0),
+            ]) as usize;
+            let detail = if msg_len > 0 && payload.len() >= 16 + msg_len {
+                let msg = dameng_protocol::message::decode_error_msg(
+                    self.server_encoding,
+                    &payload[16..16 + msg_len],
+                );
+                format!(": {}", msg)
+            } else {
+                String::new()
+            };
+            return Err(Error::AuthFailed(format!(
+                "login failed (server code {}){}",
+                frame.response_code, detail
             )));
         }
         // DbTimezone: header @40 i16 (minutes) — zq.go:2143 Dm_build_450.
