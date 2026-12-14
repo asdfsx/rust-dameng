@@ -86,6 +86,61 @@ impl LoginMessage {
         buf
     }
 
+    /// Payload with DES-CFB encrypted credentials (loginEncrypt=1),
+    /// replicating the official encrypted-login frame byte-for-byte
+    /// (wire capture, go-dm 8.1.5.88): header @24 iso=5, @28 locale=-1,
+    /// @40 rwSeparate=0, @41 NewLobFlag=1; payload = encrypted user +
+    /// encrypted password + empty appName + os "darwin" + empty host +
+    /// rwStandby(0) + empty serverOption.
+    pub fn encode_payload_des(&self, des_key: &[u8; 8]) -> BytesMut {
+        use crate::security::des_cfb_encrypt;
+        let mut buf = BytesMut::with_capacity(128);
+
+        let un_bytes = des_cfb_encrypt(des_key, self.username.as_bytes());
+        let pw_bytes = des_cfb_encrypt(des_key, self.password.as_bytes());
+        buf.put_i32_le(un_bytes.len() as i32);
+        buf.put_slice(&un_bytes);
+        buf.put_i32_le(pw_bytes.len() as i32);
+        buf.put_slice(&pw_bytes);
+
+        buf.put_i32_le(0); // appName: empty
+
+        buf.put_i32_le(6); // osName: "darwin" (runtime.GOOS)
+        buf.put_slice(b"darwin");
+
+        buf.put_i32_le(0); // hostName: empty
+        buf.put_u8(0); // rwStandby
+        buf.put_u16_le(0); // serverOption: empty
+
+        buf
+    }
+
+    pub fn encode_frame_des(
+        &self,
+        des_key: &[u8; 8],
+        _iso_level: IsolationLevel,
+        _client_tz_minutes: i16,
+    ) -> Vec<u8> {
+        let payload = self.encode_payload_des(des_key);
+        let frame = self.encode_frame(&[], IsolationLevel::ReadCommitted, 480);
+        let mut out = frame[..FRAME_HEADER_SIZE].to_vec();
+        out[6..10].copy_from_slice(&(payload.len() as i32).to_le_bytes());
+        // Official encrypted-login header: @24 iso=5, @28 locale=-1,
+        // @40 rwSeparate=0, @41 NewLobFlag=1 (wire-verified).
+        out[24..28].copy_from_slice(&5i32.to_le_bytes());
+        out[28..32].copy_from_slice(&(-1i32).to_le_bytes());
+        out[40] = 0;
+        out[41] = 1;
+        out[42] = 0;
+        let mut cs = 0u8;
+        for b in &out[0..19] {
+            cs ^= b;
+        }
+        out[19] = cs;
+        out.extend_from_slice(&payload);
+        out
+    }
+
     /// Encode to a complete frame (header + payload).
     ///
     /// The LOGIN message carries session attributes in the frame header's

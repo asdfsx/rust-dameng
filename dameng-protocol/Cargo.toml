@@ -13,6 +13,10 @@ readme = "../README.md"
 bytes = "1"
 dameng-types = { version = "0.1.0", path = "../dameng-types" }
 flate2 = "1"
+num-bigint = "0.4"
+getrandom = "0.2"
+num-traits = "0.2"
+des = "0.8"
 
 [dev-dependencies]
 bytes = "1"

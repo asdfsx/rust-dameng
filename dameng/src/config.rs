@@ -45,6 +45,12 @@ pub struct ConnectOptions {
     pub ssl_pwd: Option<String>,
     /// Message-body compression negotiation (STARTUP @24). Default off.
     pub compress: dameng_protocol::compress::CompressMode,
+    /// Encrypted login: DH + DES-CFB credential encryption (the official
+    /// driver's loginEncrypt=1 default). Disabled by default: against DM
+    /// 8.1.2.x the server answers the DH exchange but rejects the resulting
+    /// DES credentials (root cause unidentified — the crypto is verified
+    /// against the official driver byte-for-byte). Enable to experiment.
+    pub login_encrypt: bool,
 }
 
 impl ConnectOptions {
@@ -67,6 +73,7 @@ impl ConnectOptions {
             ssl_path: None,
             ssl_pwd: None,
             compress: dameng_protocol::compress::CompressMode::Off,
+            login_encrypt: false,
         }
     }
 
@@ -91,6 +98,12 @@ impl ConnectOptions {
     /// Always-on compression (every body except STARTUP).
     pub fn compress_always(self) -> Self {
         self.compress(dameng_protocol::compress::CompressMode::Always)
+    }
+
+    /// Disable encrypted login (loginEncrypt=0): plaintext credentials.
+    pub fn login_encrypt_off(mut self) -> Self {
+        self.login_encrypt = false;
+        self
     }
 
     /// Set the database schema.
@@ -246,6 +259,9 @@ impl ConnectOptions {
         }
         if let Some(sp) = query_params.get("ssl_pwd") {
             opts.ssl_pwd = Some(sp.clone());
+        }
+        if let Some(le) = query_params.get("loginEncrypt") {
+            opts.login_encrypt = !matches!(le.as_str(), "0" | "false");
         }
         if let Some(cm) = query_params.get("compress") {
             match cm.as_str() {

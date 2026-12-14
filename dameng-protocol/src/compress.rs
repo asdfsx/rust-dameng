@@ -103,6 +103,22 @@ fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Standard CRC-32 (IEEE 802.3, init 0xFFFFFFFF, final XOR 0xFFFFFFFF) —
+/// the message checksum the server enables via the STARTUP_RESPONSE @44
+/// flag during the encrypted-login handshake (go-dm zq.go:829-845
+/// `dm_build_486`).
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFFFFFF;
+    for b in data {
+        crc ^= *b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB88320 & mask);
+        }
+    }
+    crc ^ 0xFFFFFFFF
+}
+
 /// Whether an outgoing message body should be compressed
 /// (Go a.go:63-76 dm_build_18).
 pub fn should_compress(mode: CompressMode, msg_type: u8, body_len: usize) -> bool {
@@ -141,6 +157,12 @@ mod tests {
         let mut body = compress_body(b"hello", CompressId::Zlib).unwrap();
         body[0] = 99; // corrupt the prefix
         assert!(decompress_body(&body, CompressId::Zlib).is_err());
+    }
+
+    #[test]
+    fn crc32_known_vectors() {
+        assert_eq!(crc32(b""), 0);
+        assert_eq!(crc32(b"123456789"), 0xCBF43926);
     }
 
     #[test]

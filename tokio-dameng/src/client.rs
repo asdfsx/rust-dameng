@@ -282,6 +282,10 @@ pub struct Client {
     pub(crate) ssl_path: Option<String>,
     /// SSL private-key password (ConnectOptions.ssl_pwd).
     pub(crate) ssl_pwd: Option<String>,
+    /// Encrypted login (DH + DES-CFB credentials, loginEncrypt=1 — the
+    /// official default). Falls back to plaintext when the server does not
+    /// answer the DH exchange.
+    pub(crate) login_encrypt: bool,
     /// Prepared-statement cache: SQL → allocated statement id
     /// (official-driver pstmtPool model, go-dm m.go:105-112, u.go:538-616).
     pub(crate) pstmt_cache:
@@ -316,6 +320,7 @@ impl Client {
             compress_id: dameng_protocol::compress::CompressId::Zlib,
             ssl_path: None,
             ssl_pwd: None,
+            login_encrypt: false,
             pstmt_cache: std::collections::HashMap::new(),
             pstmt_order: std::collections::VecDeque::new(),
         }
@@ -395,12 +400,25 @@ impl Client {
 
     /// Complete the authentication handshake after stream is established.
     async fn authenticate(&mut self, username: &str, password: &str) -> Result<()> {
-        self.send_startup().await?;
-        let (resp, startup_encoding) = self.read_startup_response().await?;
+        let keypair = if self.login_encrypt {
+            Some(dameng_protocol::security::new_client_keypair()?)
+        } else {
+            None
+        };
+        self.send_startup(keypair.as_ref().map(|kp| kp.public)).await?;
+        let (resp, payload, startup_encoding) = self.read_startup_response().await?;
         self.challenge = resp.challenge.to_vec();
         self.state = State::Authenticating;
 
-        self.send_login(username, password).await?;
+        let session_key =
+            match (keypair.as_ref(), StartupResponse::parse_server_dh_key(&payload)) {
+                (Some(kp), Some(server_y)) => {
+                    Some(dameng_protocol::security::compute_session_key(&server_y, &kp.private)?)
+                }
+                _ => None,
+            };
+
+        self.send_login(username, password, session_key.clone()).await?;
         let (login_resp, _area) = self.read_login_response().await?;
         // Session encoding comes from the STARTUP response, not the login one.
         self.server_encoding = startup_encoding;
@@ -422,6 +440,7 @@ impl Client {
         client.compress_mode = opts.compress;
         client.ssl_path = opts.ssl_path.clone();
         client.ssl_pwd = opts.ssl_pwd.clone();
+        client.login_encrypt = opts.login_encrypt;
 
         if opts.ssl {
             client.connect_ssl(&opts.username, &opts.password).await?;
@@ -439,14 +458,17 @@ impl Client {
         Self::connect_with(&opts).await
     }
 
-    async fn send_startup(&mut self) -> Result<()> {
-        let msg = StartupMessage::new();
-        let frame_data = msg.encode_frame(self.compress_mode);
+    async fn send_startup(&mut self, dh_public: Option<[u8; 64]>) -> Result<()> {
+        let mut msg = StartupMessage::new();
+        if let Some(y) = dh_public {
+            msg = msg.with_dh_public(&y);
+        }
+        let frame_data = msg.encode_frame(self.compress_mode, self.login_encrypt);
         self.write_all(&frame_data).await?;
         Ok(())
     }
 
-    async fn read_startup_response(&mut self) -> Result<(StartupResponse, ServerEncoding)> {
+    async fn read_startup_response(&mut self) -> Result<(StartupResponse, Vec<u8>, ServerEncoding)> {
         let (frame, payload) = self.read_message().await?;
         if frame.msg_type != STARTUP_RESPONSE && frame.msg_type != ACK {
             return Err(Error::ConnectionFailed(format!(
@@ -460,13 +482,16 @@ impl Client {
         // header @28 (authoritative, zq.go:2771) — not a login payload byte.
         self.server_msg_version = resp.msg_version;
         self.server_crc_mode = resp.crc_mode;
-        Ok((resp, ServerEncoding::from_protocol_value(frame.server_encoding)))
+        Ok((resp, payload, ServerEncoding::from_protocol_value(frame.server_encoding)))
     }
 
-    async fn send_login(&mut self, username: &str, password: &str) -> Result<()> {
+    async fn send_login(&mut self, username: &str, password: &str, session_key: Option<Vec<u8>>) -> Result<()> {
         let login = LoginMessage::new(username, password, &self.host);
         let client_tz: i16 = (chrono::Local::now().offset().local_minus_utc() / 60) as i16;
-        let frame_data = login.encode_frame(&self.challenge, self.isolation_level, client_tz);
+        let frame_data = match &session_key {
+            Some(key) => login.encode_frame_des(&key8_from(&key), self.isolation_level, client_tz),
+            None => login.encode_frame(&self.challenge, self.isolation_level, client_tz),
+        };
         self.write_all(&frame_data).await?;
         Ok(())
     }
@@ -1277,7 +1302,7 @@ impl Client {
             }
         }
 
-        stream.write_all(data).await?;
+        stream.write_all(&data).await?;
         Ok(())
     }
 
@@ -1560,4 +1585,13 @@ mod tests {
         let result = client.rollback().await;
         assert!(matches!(result, Err(Error::NotConnected)));
     }
+}
+
+
+/// DES key = first 8 bytes of the session key (zze.go:49 `des.NewCipher(key[:8])`).
+fn key8_from(session_key: &[u8]) -> [u8; 8] {
+    let mut key = [0u8; 8];
+    let n = session_key.len().min(8);
+    key[..n].copy_from_slice(&session_key[..n]);
+    key
 }

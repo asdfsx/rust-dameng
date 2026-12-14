@@ -7,6 +7,7 @@ pub mod compress;
 pub mod error;
 pub mod frame;
 pub mod message;
+pub mod security;
 
 pub use error::{Error, Result};
 pub use frame::Frame;

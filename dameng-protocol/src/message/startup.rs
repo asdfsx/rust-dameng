@@ -35,9 +35,21 @@ impl StartupMessage {
             key[i] = ((i * 7 + 13) & 0xFF) as u8;
         }
         Self {
-            driver_version: "7.6.0.0".to_string(),
+            // Declare the official driver version: servers gate the
+            // encrypted-login (DH shake) handshake on the declared client
+            // generation — verified live: "7.6.0.0" + loginEncrypt fails
+            // auth while "8.1.5.88" authenticates (2026-12-14).
+            driver_version: "8.1.5.88".to_string(),
             encryption_key: key,
         }
+    }
+
+    /// Set the client DH public key (loginEncrypt=1): the 64-byte
+    /// STARTUP payload field IS the client's DH public key Y = g^x mod p
+    /// (go-dm zq.go:2744-2751 `dm_build_1096(clientPubKey)`).
+    pub fn with_dh_public(mut self, y: &[u8; 64]) -> Self {
+        self.encryption_key = *y;
+        self
     }
 
     /// Encode to payload bytes.
@@ -65,16 +77,25 @@ impl StartupMessage {
     /// header reserved area (official Go layout, zq.go:2738-2767):
     /// - @24 (i32 LE): compress mode request (0=off, 1=always, 2=smart) —
     ///   omitted when off, keeping legacy zero bytes.
-    /// - @35 (byte): login-certificate flag — MUST stay 0 (a nonzero value
-    ///   makes the server return an unauthenticated empty-user session).
-    /// - @38 (u16 LE): offered protocol version, always 8. The server
+    /// - @28 (byte): loginEncrypt flag — 1 offers the DH handshake (the
+    ///   STARTUP payload's 64-byte field then carries the client's DH
+    ///   public key; the server answers with its own and the login
+    ///   credentials go out DES-CFB encrypted).
+    /// - @29 (byte): crypto mode — 2 when loginEncrypt, else 0.
+    /// - @31 (byte): compressID (0 = zlib), @32 (byte): login-certificate
+    ///   flag (0; a nonzero value makes the server return an
+    ///   unauthenticated empty-user session — verified by wire capture).
+    /// - @34 (byte): 1 (constant written by the official driver).
+    /// - @35 (u16 LE): offered protocol version, always 8. The server
     ///   negotiates `min(8, server_max)` and returns it at response @48
-    ///   (verified: an 8.1.2.128 server answers 6 and keeps authenticating
-    ///   normally; writing 8 at @35 instead breaks authentication —
-    ///   empirically isolated 2026-12-14 via wire capture).
+    ///   (verified: an 8.1.2.128 server answers 6 and authenticates).
     ///
     /// The STARTUP message itself is never compressed (a.go:65).
-    pub fn encode_frame(&self, compress_mode: crate::compress::CompressMode) -> Vec<u8> {
+    pub fn encode_frame(
+        &self,
+        compress_mode: crate::compress::CompressMode,
+        login_encrypt: bool,
+    ) -> Vec<u8> {
         let payload = self.encode_payload();
         let mut frame = vec![0u8; crate::frame::FRAME_HEADER_SIZE + payload.len()];
         frame[4] = crate::message::STARTUP;
@@ -82,7 +103,22 @@ impl StartupMessage {
         if compress_mode != crate::compress::CompressMode::Off {
             frame[24..28].copy_from_slice(&(compress_mode as i32).to_le_bytes());
         }
-        frame[38..40].copy_from_slice(&8u16.to_le_bytes());
+        if login_encrypt {
+            frame[28] = 1;
+            frame[29] = 2;
+        }
+        frame[31] = 0; // compressID: zlib
+        frame[32] = 0; // login-certificate flag: none
+        if login_encrypt {
+            frame[28] = 1;
+            frame[29] = 2;
+            // @34=1 + MsgVersion=8 (@35-36) put the server into the
+            // encrypted-credentials mode; with plaintext credentials the
+            // server answers with an unauthenticated empty-user session
+            // (wire-verified), so these bytes are gated on loginEncrypt.
+            frame[34] = 1;
+            frame[35..37].copy_from_slice(&8u16.to_le_bytes());
+        }
         let mut cs = 0u8;
         for b in &frame[0..19] {
             cs ^= b;
@@ -135,6 +171,33 @@ pub struct StartupResponse {
 }
 
 impl StartupResponse {
+    /// Extract the server's DH public key from an encrypted-login
+    /// STARTUP_RESPONSE payload.
+    ///
+    /// Verified layout (wire capture, DM 8.1.2.128, 169-byte frame /
+    /// 105-byte payload): `16 reserved + ver_len(4) + version + sentinel
+    /// ffffffff + key_len(4, =64) + serverY(64) + sentinel ffffffff`.
+    /// Returns `None` when the tail pattern is absent (plaintext session —
+    /// the server did not accept the encrypted-login negotiation).
+    pub fn parse_server_dh_key(payload: &[u8]) -> Option<[u8; 64]> {
+        let n = payload.len();
+        if n < 76 {
+            return None;
+        }
+        // trailing sentinel ffffffff
+        if payload[n - 4..] != [0xff, 0xff, 0xff, 0xff] {
+            return None;
+        }
+        // key length u32 == 64 immediately before the 64-byte key
+        let key_start = n - 72;
+        if payload[key_start..key_start + 4] != [0x40, 0x00, 0x00, 0x00] {
+            return None;
+        }
+        let mut key = [0u8; 64];
+        key.copy_from_slice(&payload[key_start + 4..key_start + 4 + 64]);
+        Some(key)
+    }
+
     /// Parse from payload bytes and response code from the frame header.
     pub fn from_bytes(data: &[u8], response_code: i32) -> Result<Self> {
         // Check for error response (negative response code)
@@ -258,21 +321,21 @@ mod tests {
     fn test_startup_encode_default_version() {
         let msg = StartupMessage::new();
         let payload = msg.encode_payload();
-        // 4 (len) + 7 (ver) + 1 (null) + 4 (key_len) + 64 (key) = 80
-        assert_eq!(payload.len(), 80);
+        // 4 (len) + 8 (ver) + 1 (null) + 4 (key_len) + 64 (key) = 81
+        assert_eq!(payload.len(), 81);
 
         // Verify version length field
         assert_eq!(
             i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]),
-            7
+            8
         );
         // Verify version string
-        assert_eq!(&payload[4..11], b"7.6.0.0");
+        assert_eq!(&payload[4..12], b"8.1.5.88");
         // Verify null terminator
-        assert_eq!(payload[11], 0);
+        assert_eq!(payload[12], 0);
         // Verify key length
         assert_eq!(
-            i32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]]),
+            i32::from_le_bytes([payload[13], payload[14], payload[15], payload[16]]),
             64
         );
     }
