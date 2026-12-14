@@ -530,7 +530,7 @@ impl From<Option<Vec<u8>>> for DmValue {
 ///     &[&name, &age],
 /// )?;
 /// ```
-pub trait ToDmValue {
+pub trait ToDmValue: Sync {
     /// Convert this value into a `DmValue`.
     fn to_dm_value(&self) -> DmValue;
 }
