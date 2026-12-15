@@ -13,6 +13,7 @@
 //!   SELECT * FROM DM_OBS WHERE ID = 2 FOR UPDATE NOWAIT;  -- expect lock error
 
 use std::time::Duration;
+use tokio_dameng::config::ConnectOptions;
 use tokio_dameng::{Client, Pool, PoolConfig};
 
 fn env(k: &str, d: &str) -> String {
@@ -48,11 +49,15 @@ async fn main() {
     drop(c);
 
     // ---- Phase B: pool leaks an open transaction with a row lock ----
-    let pool = Pool::new(
+    let opts = ConnectOptions::new(
         &env("DM_HOST", "127.0.0.1"),
         env("DM_PORT", "5236").parse().unwrap_or(5236),
         &env("DM_USER", "SYSDBA"),
         &env("DM_PASS", "SYSDBA001"),
+    )
+    .auto_commit(true);
+    let pool = Pool::new(
+        opts,
         PoolConfig {
             min_idle: 0,
             max_size: 2,

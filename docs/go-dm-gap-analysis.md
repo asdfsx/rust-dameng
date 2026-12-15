@@ -1,0 +1,76 @@
+# 与 go-dm 的差距清单（改进项）
+
+对照官方 Go 驱动 go-dm 8.1.5.88（`/Users/sunxia/git-project/go-dm/dm`）盘点本仓库驱动的可改进项。
+证据来源：go-dm 源码盘点（混淆代码，文件为单字母命名）、本仓库代码审查、以及 DM 8.1.2.128 容器上的实测。
+状态随修复进度更新；每项修复后在“状态”列标注。
+
+## P0 正确性
+
+| # | 差距 | go-dm 的做法 | 本驱动原状 | 证据 | 状态 |
+|---|---|---|---|---|---|
+| 1 | 参数化 SELECT 只返回内联批（tokio 1 行 / sync 0 行） | 参数化查询完整分页，20000 行全回 | tokio：`BIND_EXEC2` 帧用 `build_message + encode_payload` 发出，帧头 opts 全零 → 线上 `maxRows=0` → 服务器发完内联批即结束语句，FETCH 报 -2002 被静默吞掉。sync：响应帧为纯行帧（`col_count=0`），被当成 DML ACK 解析 | 实测：go `rows=20000 first=1 last=20000`；rust tokio `left: 1 right: 5000`、sync `rows=0` | **已修复** |
+| 2 | 取消安全无显式保障 | ctx 取消 → 标记 canceled 并关闭连接 | 无“操作进行中”标记；`PooledConnection::drop` 无条件归还连接；`Pool::get` 在连接途中被取消会泄漏信号量许可 | 实测 `select!` 中途取消大查询：后续行为不确定（有时正常、有时 `connection closed`）；池内仅靠借用时的 `SELECT 1` 探测碰巧兜底 | **已修复** |
+
+## P1 健壮性 / 易用性
+
+| # | 差距 | 本驱动原状 | go-dm | 状态 |
+|---|---|---|---|---|
+| 3 | 连接池不接受 `ConnectOptions` | `Pool::new(host, port, user, pass, cfg)` 内部走 `Client::new().connect()`，TLS/压缩/时区/schema/charset/login_encrypt 全部丢失 | connector 持有全部 DSN 选项 | **已修复** |
+| 4 | 每次借用都跑 `SELECT 1 FROM DUAL` 健康探测 | `pool.rs` `Pool::get`，每次借用 2 个往返 | database/sql 不在借用时探测，靠 `maxLifetime` | 待讨论 |
+| 5 | 错误码非结构化 | 查询错误塞进 `QueryFailed(String)`，边界逻辑用 `msg.contains("-2002")` 字符串匹配；`ServerError(i32, String)` 变体闲置 | 错误码常量 + i18n | 待讨论 |
+| 6 | BDTA 行集格式不支持 | `from_wire` 直接返回 Err | 默认支持 | 待讨论 |
+| 7 | 类型覆盖窄 | 无 INTERVAL、TIME_TZ/DATETIME_TZ、ARRAY/CLASS/CURSOR、多结果集 | 全覆盖（`zzn.go:346-433`、`u.go:807-981`） | 待讨论 |
+| 8 | LOB 能力 | 仅 `read_lob` 一次读全；无分块流式、无 lobMode、无写/截断 | `lobMode 1/2`、`DmBlob` Read/Write/Truncate | 待讨论 |
+| 9 | 结果集全量物化 | `query()` 内部 fetch 到底；`fetch_more` 公开但无流式 Rows API | `Rows.Next` 按需分批取 | 待讨论 |
+
+## P2 功能面
+
+| # | 差距 | go-dm | 状态 |
+|---|---|---|---|
+| 10 | 连接选项缺：`appName/osName`、`sessionTimeout`（服务端超时）、`columnNameCase`、`compatibleMode`、`maxRows`、`clobToBytes`、`continueBatchOnError/batchType` | 全部 DSN 可配 | 待讨论 |
+| 11 | 高可用：EP 组、`loginMode` 主备排序、故障转移、`driverReconnect`、读写分离 | 完整（`x.go`/`y.go`/`zf.go`/`zg.go`） | 待讨论 |
+| 12 | 安全：Kerberos、UKey、第三方密码卡插件、通信加密 + CRC-32 登录 | 支持 | 待讨论 |
+| 13 | 生态：无真正的 sqlx/deadpool/bb8 适配（`sqlx/` 目录只是辅助类型）；无 ORM 集成 | 自带 gorm dialect | 待讨论 |
+
+## P3 小项
+
+| # | 差距 | 状态 |
+|---|---|---|
+| 14 | `log` 仅 3 处调用点，无 SQL 日志/慢 SQL 统计；无 i18n | 待讨论 |
+| 15 | 列 `baseName` 已请求但在 `Column` 中丢弃；`fetch_more` 的 prefetch 字节参数被忽略 | 待讨论 |
+| 16 | **dameng-types 4 个测试陈旧**：断言用旧类型码（INT=4），实现已按 `zzn.go` 线上表（INT=7）修正 | 待讨论 |
+| 17 | **sync crate 预存在失败**（HEAD 上即失败，与本轮改动无关）：`blob_roundtrip_returns_inserted_bytes`（BLOB 回读全 0）、`stmt_cache_reuses_prepared_statements`（相同 SQL 缓存条目数 ≠ 1） | 待讨论 |
+
+## 已修复项的细节
+
+### #1 参数化 SELECT 分页
+
+根因有三层，均已修复：
+
+1. **帧头缺执行选项**：`do_query_with_params` 改用 `BindExec2Message::encode_frame`，`maxRows=INT64_MAX` 随帧头上线路。
+2. **PREPARE 响应未解析结果列**：绑定路由的数据帧只含行、不含列描述符（列在 PREPARE 响应里）。新增 `PrepareMeta::from_frame`，按 go-dm `zq.go dm_build_480/857` 的布局解析：帧头 `@22 paramCount`、`@24 colCount`；payload = 参数描述符（32B 定长 + 名称串）在前，结果列描述符在后。原 `from_bytes` 把类型名当参数名、把 nullable 当 io，且遇到无名参数（如 `?`）就停止解析——已替换。
+3. **sync crate 语句分配方式不一致**：`acquire_prepared` 原用 `READY` 帧充当语句分配（不带 `readBaseColName=1`），返回的列描述符不带 baseName，与 `parse_column` 的格式假设不符。统一改用 `allocate_statement()`（msg 3 + flag 1），与 tokio 一致。
+
+回归测试：`tokio-dameng/tests/async_residual.rs::parameterized_select_is_paginated`、`dameng/tests/server_roundtrip.rs::parameterized_select_is_paginated`（5000 行逐行断言）。
+
+### #2 取消安全
+
+- `Client` 新增 `in_flight` 标志 + `wire_op!` 宏，包住全部 17 个走网络的公开方法。future 被中途丢弃时标志保持为 set；下一次公开调用 `check_abandoned` 检测到后关闭连接并返回明确错误（`previous operation was cancelled mid-flight; connection discarded`），绝不读取残留帧。内部代码一律调用未包装的 `*_inner`，因此公开入口处标志为 set 只可能是“被中断”。
+- `PooledConnection::drop`：`in_flight` 为 true 时直接丢弃连接（不归还池）。
+- `Pool::get`：用 `PermitReservation` 守卫取代裸 `mem::forget(permit)`，`get()` 中途被取消时归还信号量许可（原先会永久损失一个池槽位）。
+
+回归测试：`tokio-dameng/tests/async_residual.rs::cancelled_query_discards_connection`（裸 Client `select!` 取消后快速失败；池内 abort 任务后下一个借用者拿到健全连接，循环 3 次）。
+
+### #3 连接池接受 ConnectOptions
+
+`Pool::new(opts: ConnectOptions, config)`，所有连接经 `Client::connect_with(&opts)` 创建；重置路径恢复 `opts.auto_commit`。全部调用方已迁移（示例 2 处、测试 1 处、池单测）。
+
+回归测试：`tokio-dameng/tests/async_residual.rs::pool_honours_connect_options`（`auto_commit(false)` 的池连接 INSERT 不提交，另一会话看不到）。
+
+## 验证记录（2026-12-15）
+
+- `cargo test --workspace`：dameng 31 ✓ / tokio 13 ✓ / dameng-protocol 121+9 ✓；dameng-types 4 个失败为 #16。
+- `DM_TEST=1 cargo test -p tokio-dameng --test async_residual`：10/10 ✓。
+- `DM_TEST=1 cargo test -p dameng --test server_roundtrip`：11/13，2 个失败为 #17（HEAD 上即失败）。
+- `stress_test` 示例（池并发 4 组）全部通过。
+- 基准：A 1475~2517ms / B 7425~9683ms / C 14~26ms，rows=20000 ×3（与优化前同量级，守卫无回退）。

@@ -8,6 +8,8 @@
 use bytes::{BufMut, BytesMut};
 
 use crate::frame::FRAME_HEADER_SIZE;
+use crate::message::response::Column;
+use dameng_types::encoding::{decode_from_server, ServerEncoding};
 
 /// Client->Server EXEC message (type 5).
 ///
@@ -348,8 +350,10 @@ impl ExecMessageV2 {
 /// Rust driver applies the same merge in the statement-cache paths.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PrepareParam {
-    /// Server-assigned parameter name (the inferred type name, e.g. "INT").
+    /// Server-assigned parameter name (usually empty for `?` markers).
     pub name: String,
+    /// Inferred type name, e.g. "INT", "VARCHAR", "BLOB".
+    pub type_name: String,
     /// Server type code — same wire enum as bind descriptors (INT=7,
     /// VARCHAR=2, BLOB=12 verified against DM 8.1.2.128).
     pub type_code: i32,
@@ -357,71 +361,118 @@ pub struct PrepareParam {
     pub precision: i32,
     /// Scale.
     pub scale: i32,
-    /// IO direction (1 = IN per observed traffic).
-    pub io: i32,
+    /// Whether the parameter accepts NULL.
+    pub nullable: bool,
+    /// IO direction (0 = IN, 1 = OUT, 2 = INOUT).
+    pub io_type: i32,
 }
 
-/// Parsed EXEC(5) prepare response.
+/// Parsed EXEC(5) prepare response (go-dm zq.go dm_build_480/857).
 ///
-/// Layout (verified 2026-12-14 against DM 8.1.2.128 with INT, VARCHAR,
-/// BLOB, DEC and DATETIME columns) — a flat sequence of parameter blocks,
-/// no header:
+/// Frame header: `@22 paramCount (u16)`, `@24 colCount (u16)`. Payload:
+/// `paramCount` parameter descriptors, then `colCount` result column
+/// descriptors (same layout as in result data frames), then a trailing
+/// byte:
 ///
 /// ```text
 /// per parameter:
-///   type_code  i32 LE
-///   precision  i32 LE
-///   scale      i32 LE
-///   io         i32 LE   (1 = IN)
-///   reserved   8 bytes
-///   pad        2 bytes
-///   name_len   u32 LE
-///   pad        2 bytes
-///   name       UTF-8, name_len bytes
+///   type_code   i32 LE
+///   precision   i32 LE
+///   scale       i32 LE
+///   nullable    i32 LE   (!= 0)
+///   item_flag   u16 LE   (bit 0x02 lob)
+///   reserved    4 bytes
+///   io_type     u16 LE
+///   name_len, type_name_len, table_len, schema_len   u16 LE each
+///   name, type_name, table, schema
+///   [lob only] lob_tab_id i32 LE, lob_col_id u16 LE
 /// ```
 ///
-/// The response may be truncated mid-parameter — parsing is tolerant.
-#[derive(Debug, Clone, PartialEq, Default)]
+/// Parsing is count-driven and tolerant: it stops at the first incomplete
+/// descriptor.
+#[derive(Debug, Clone, Default)]
 pub struct PrepareMeta {
     pub params: Vec<PrepareParam>,
+    /// Result columns of a SELECT statement (empty for DML).
+    pub columns: Vec<Column>,
 }
 
 impl PrepareMeta {
-    /// Parse the prepare-response payload. Never fails on odd tail bytes —
-    /// stops at the first incomplete parameter block.
-    pub fn from_bytes(data: &[u8]) -> Self {
+    /// Parse the prepare response from the frame header reserved area
+    /// (`frame[20..64]`) and the payload.
+    pub fn from_frame(header_area: &[u8], payload: &[u8], encoding: ServerEncoding) -> Self {
+        let u16at = |o: usize| -> usize {
+            header_area.get(o..o + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]) as usize)
+        };
+        let param_count = u16at(2);
+        let col_count = u16at(4);
+
         let mut params = Vec::new();
         let mut off = 0usize;
-        while off + 24 <= data.len() {
-            let rd =
-                |o: usize| i32::from_le_bytes(data[o..o + 4].try_into().unwrap());
-            let type_code = rd(off);
-            let precision = rd(off + 4);
-            let scale = rd(off + 8);
-            let io = rd(off + 12);
-            // 8 reserved bytes then 2 pad: name_len starts at off+26.
-            if off + 30 > data.len() {
-                break;
+        for _ in 0..param_count {
+            match parse_prepare_param(payload, &mut off, encoding) {
+                Some(p) => params.push(p),
+                None => return Self { params, columns: Vec::new() },
             }
-            let name_len =
-                u32::from_le_bytes(data[off + 26..off + 30].try_into().unwrap()) as usize;
-            let name_start = off + 32; // 4-byte length + 2-byte pad
-            if name_len == 0 || name_start + name_len > data.len() {
-                break;
-            }
-            let name =
-                String::from_utf8_lossy(&data[name_start..name_start + name_len]).to_string();
-            params.push(PrepareParam {
-                name,
-                type_code,
-                precision,
-                scale,
-                io,
-            });
-            off = name_start + name_len;
         }
-        Self { params }
+        let mut columns = Vec::new();
+        for _ in 0..col_count {
+            match super::response::parse_column(payload, &mut off, encoding) {
+                Ok(c) => columns.push(c),
+                Err(_) => break,
+            }
+        }
+        Self { params, columns }
     }
+}
+
+/// Read one parameter descriptor, advancing `off`. `None` when truncated.
+fn parse_prepare_param(
+    payload: &[u8],
+    off: &mut usize,
+    encoding: ServerEncoding,
+) -> Option<PrepareParam> {
+    let base = *off;
+    let rd_i32 = |o: usize| i32::from_le_bytes(payload[o..o + 4].try_into().unwrap());
+    let rd_u16 = |o: usize| u16::from_le_bytes([payload[o], payload[o + 1]]);
+    if base + 32 > payload.len() {
+        return None;
+    }
+    let type_code = rd_i32(base);
+    let precision = rd_i32(base + 4);
+    let scale = rd_i32(base + 8);
+    let nullable = rd_i32(base + 12) != 0;
+    let item_flag = rd_u16(base + 16);
+    let io_type = rd_u16(base + 22) as i32;
+    let lob = item_flag & 0x02 != 0;
+
+    let mut cur = base + 32;
+    let mut take = |n: usize| -> String {
+        let end = (cur + n).min(payload.len());
+        let s = decode_from_server(encoding, &payload[cur..end]);
+        cur = end;
+        s
+    };
+    let name = take(rd_u16(base + 24) as usize);
+    let type_name = take(rd_u16(base + 26) as usize);
+    let _table = take(rd_u16(base + 28) as usize);
+    let _schema = take(rd_u16(base + 30) as usize);
+    if lob {
+        cur += 6;
+    }
+    if cur > payload.len() {
+        return None;
+    }
+    *off = cur;
+    Some(PrepareParam {
+        name,
+        type_name,
+        type_code,
+        precision,
+        scale,
+        nullable,
+        io_type,
+    })
 }
 
 #[cfg(test)]
@@ -450,46 +501,97 @@ mod tests {
         0x00,
     ];
 
+    fn header(param_count: u16, col_count: u16) -> [u8; 44] {
+        let mut h = [0u8; 44];
+        h[2..4].copy_from_slice(&param_count.to_le_bytes());
+        h[4..6].copy_from_slice(&col_count.to_le_bytes());
+        h
+    }
+
     #[test]
     fn test_prepare_meta_two_params() {
-        let meta = PrepareMeta::from_bytes(TWO_PARAM_PREPARE);
+        let meta = PrepareMeta::from_frame(&header(2, 0), TWO_PARAM_PREPARE, ServerEncoding::Utf8);
         assert_eq!(meta.params.len(), 2);
-        assert_eq!(meta.params[0].name, "INT");
+        assert!(meta.columns.is_empty());
+        assert_eq!(meta.params[0].type_name, "INT");
         assert_eq!(meta.params[0].type_code, 7);
         assert_eq!(meta.params[0].precision, 4);
         assert_eq!(meta.params[0].scale, 0);
-        assert_eq!(meta.params[0].io, 1);
-        assert_eq!(meta.params[1].name, "VARCHAR");
+        assert!(meta.params[0].nullable);
+        assert_eq!(meta.params[0].io_type, 0);
+        assert_eq!(meta.params[1].type_name, "VARCHAR");
         assert_eq!(meta.params[1].type_code, 2);
         assert_eq!(meta.params[1].precision, 80);
     }
 
     #[test]
     fn test_prepare_meta_blob_param() {
-        let meta = PrepareMeta::from_bytes(BLOB_PREPARE);
+        let meta = PrepareMeta::from_frame(&header(1, 0), BLOB_PREPARE, ServerEncoding::Utf8);
         assert_eq!(meta.params.len(), 1);
-        assert_eq!(meta.params[0].name, "BLOB");
+        assert_eq!(meta.params[0].type_name, "BLOB");
         assert_eq!(meta.params[0].type_code, 12);
         assert_eq!(meta.params[0].precision, i32::MAX);
-        assert_eq!(meta.params[0].io, 1);
+        assert!(meta.params[0].nullable);
     }
 
     #[test]
     fn test_prepare_meta_short_payload() {
-        let meta = PrepareMeta::from_bytes(&[0u8; 10]);
+        let meta = PrepareMeta::from_frame(&header(1, 0), &[0u8; 10], ServerEncoding::Utf8);
         assert!(meta.params.is_empty());
-        let meta = PrepareMeta::from_bytes(&[]);
+        let meta = PrepareMeta::from_frame(&header(1, 1), &[], ServerEncoding::Utf8);
+        assert!(meta.params.is_empty() && meta.columns.is_empty());
+        let meta = PrepareMeta::from_frame(&[], &[], ServerEncoding::Utf8);
         assert!(meta.params.is_empty());
     }
 
+    /// Unnamed parameters are valid descriptors, not a terminator: the
+    /// old parser stopped at the first zero-length name and lost them.
     #[test]
-    fn test_prepare_meta_empty_names_skipped() {
-        // zero name length terminates parsing without looping
-        let mut data = vec![0u8; 26];
-        data.extend_from_slice(&0u32.to_le_bytes());
-        data.extend_from_slice(&[0u8; 40]);
-        let meta = PrepareMeta::from_bytes(&data);
-        assert!(meta.params.is_empty());
+    fn test_prepare_meta_unnamed_params_are_counted() {
+        let mut data = vec![0u8; 32]; // INT param without any name
+        data[0..4].copy_from_slice(&7i32.to_le_bytes());
+        data[12..16].copy_from_slice(&1i32.to_le_bytes());
+        let meta = PrepareMeta::from_frame(&header(1, 0), &data, ServerEncoding::Utf8);
+        assert_eq!(meta.params.len(), 1);
+        assert_eq!(meta.params[0].type_code, 7);
+        assert_eq!(meta.params[0].type_name, "");
+    }
+
+    /// Captured prepare response for
+    /// `SELECT LEVEL, LEVEL*2 FROM DUAL CONNECT BY LEVEL <= ?` on DM
+    /// 8.1.2.128: one unnamed INT parameter, then the two result columns.
+    #[test]
+    fn test_prepare_meta_params_then_columns() {
+        let col = |name: &[u8], prec: i32| -> Vec<u8> {
+            let mut d = vec![0u8; 32];
+            d[0..4].copy_from_slice(&7i32.to_le_bytes());
+            d[4..8].copy_from_slice(&prec.to_le_bytes());
+            d[12..16].copy_from_slice(&1i32.to_le_bytes());
+            d[16..18].copy_from_slice(&4u16.to_le_bytes());
+            d[24..26].copy_from_slice(&(name.len() as u16).to_le_bytes());
+            d[26..28].copy_from_slice(&7u16.to_le_bytes());
+            d.extend_from_slice(name);
+            d.extend_from_slice(b"INTEGER");
+            d.extend_from_slice(&[0, 0]); // baseName (length-prefixed, empty)
+            d
+        };
+        let mut param = vec![0u8; 32];
+        param[0..4].copy_from_slice(&7i32.to_le_bytes());
+        param[12..16].copy_from_slice(&1i32.to_le_bytes());
+        param[16..18].copy_from_slice(&8u16.to_le_bytes());
+        let mut data = param;
+        data.extend(col(b"LEVEL", 4));
+        data.extend(col(b"LEVEL*2", 4));
+        data.push(0);
+
+        let meta = PrepareMeta::from_frame(&header(1, 2), &data, ServerEncoding::Utf8);
+        assert_eq!(meta.params.len(), 1);
+        assert_eq!(meta.params[0].type_code, 7);
+        assert_eq!(meta.columns.len(), 2);
+        assert_eq!(meta.columns[0].name, "LEVEL");
+        assert_eq!(meta.columns[0].type_name, "INTEGER");
+        assert_eq!(meta.columns[0].type_code, 7);
+        assert_eq!(meta.columns[1].name, "LEVEL*2");
     }
 
     // --- ExecMessage (simple) tests ---

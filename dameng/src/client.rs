@@ -802,11 +802,12 @@ impl Client {
         sql: &str,
         has_result_set: bool,
     ) -> Result<ResultSet> {
-        // Parameter-less SELECTs use the direct-exec flow (allocate →
-        // EXEC(5) with the SQL in the body → FETCH loop): BIND_EXEC2 result
-        // sets are not FETCH-addressable on DM8 8.1.2.x (fetch yields -2002
-        // "SQL statement not prepared" — verified by wire capture against
-        // dm-pure, whose parameter-less queries never take the bind path).
+        // Parameter-less SELECTs take the direct-exec flow (allocate →
+        // EXEC(5) with the SQL in the body → FETCH loop): no prepare round
+        // trip, same as dm-pure. Parameterized ones continue below with
+        // prepare + BIND_EXEC2; that result set is FETCH-paginated too, as
+        // long as the execution options (maxRows = INT64_MAX) are in the
+        // frame header (`encode_frame`).
         if params.is_empty() && has_result_set {
             return self.query_direct(sql);
         }
@@ -829,7 +830,7 @@ impl Client {
        );
         self.write_all(&bind_exec2.encode_frame(stmt_id))?;
 
-        let mut rs = self.read_exec_response(has_result_set)?;
+        let mut rs = self.read_exec_response(has_result_set, &meta.columns)?;
         if has_result_set {
             // BIND_EXEC2 SELECT: FETCH uses the allocated statement id as the
             // cursor; keep fetching until the server returns an empty batch
@@ -914,17 +915,10 @@ impl Client {
             return Ok((stmt_id, meta.clone()));
         }
 
-        // Allocate: msg 3 — id comes back in the response frame's handle field.
-        self.write_all(&Frame::new(READY, 0, 0).encode())?;
-        let (alloc_frame, alloc_payload) = self.read_message()?;
-        if alloc_frame.response_code < 0 {
-            return Err(Error::ConnectionFailed(format!(
-                "allocate statement failed: code={}",
-                alloc_frame.response_code
-            )));
-        }
-        let stmt_id = StatementAllocateMessage::parse_response(alloc_frame.handle, &alloc_payload)
-            .map_err(|e| Error::Protocol(e))?;
+        // Allocate: msg 3 with readBaseColName = 1, so the statement's
+        // column descriptors carry the baseName field `parse_column`
+        // expects (same as tokio-dameng).
+        let stmt_id = self.allocate_statement()?;
 
         // Prepare: EXEC(5) bound to the allocated id.
         let exec = ExecMessage::new(sql, 0);
@@ -937,7 +931,11 @@ impl Client {
                 String::from_utf8_lossy(&exec_payload)
             )));
         }
-        let meta = dameng_protocol::message::exec::PrepareMeta::from_bytes(&exec_payload);
+        let meta = dameng_protocol::message::exec::PrepareMeta::from_frame(
+            &exec_frame.header_area,
+            &exec_payload,
+            self.server_encoding,
+        );
 
         // Cache with LRU eviction (free the victim server-side, best effort).
         while self.pstmt_cache.len() >= Self::PSTMT_CACHE_CAP {
@@ -1231,7 +1229,10 @@ impl Client {
     /// with no trailing messages either.
     /// For BIND_EXEC2 SELECT queries, the server returns col_count=0 and we should
     /// not try to parse inline data — it must be fetched via FETCH.
-    fn read_exec_response(&mut self, has_result_set: bool) -> Result<ResultSet> {
+    /// `known_columns` — the statement's result columns when already known
+    /// from the PREPARE response (parameterized statements); the BIND_EXEC2
+    /// data frame then carries rows only (no descriptors, col_count = 0).
+    fn read_exec_response(&mut self, has_result_set: bool, known_columns: &[Column]) -> Result<ResultSet> {
         // Skip intermediate frames: cmd=0 state notices and short ACK
         // notices (≤30B) — the result frame (187, length > 30) carries
         // [column descriptors][first row batch] (dm-pure client.rs:592-607
@@ -1265,6 +1266,23 @@ impl Client {
             // OPE(91) DML: empty ACK with affected rows in header reserved area at offset 24.
             let affected = frame.update_count;
             return Ok(ResultSet::with_data(Vec::new(), Vec::new(), 0, affected));
+        }
+
+        if frame.msg_type == ACK && has_result_set && !known_columns.is_empty() {
+            // BIND_EXEC2 result frame: rows only, parsed with the prepared
+            // columns.
+            let fr = FetchResponse::from_wire(
+                &frame.header_area,
+                &payload,
+                known_columns,
+                self.server_encoding,
+            )?;
+            return Ok(ResultSet::with_data(
+                known_columns.to_vec(),
+                fr.rows,
+                frame.handle as i16,
+                fr.total_row_count.max(0) as u64,
+            ));
         }
 
         if frame.msg_type == ACK {
@@ -1452,7 +1470,7 @@ impl Client {
         let mut frame = Frame::new(EXEC, stmt_id, body.len() as i32);
         frame.header_area = opts;
         self.write_all(&frame.encode_with_payload(&body))?;
-        let mut rs = self.read_exec_response(true)?;
+        let mut rs = self.read_exec_response(true, &[])?;
         // The initial response only carries the first batch (~100 rows);
         // keep FETCHing until the server returns an empty batch.
         rs.cursor_id = stmt_id as i16;

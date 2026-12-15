@@ -4,6 +4,7 @@
 //!
 //! Skips silently when DM_TEST is unset.
 
+use tokio_dameng::config::ConnectOptions;
 use tokio_dameng::{Client, Pool, PoolConfig};
 
 fn env(k: &str, d: &str) -> String {
@@ -104,11 +105,15 @@ fn async_error_text_is_decoded_with_server_encoding() {
 fn pool_release_resets_uncommitted_transaction_state() {
     let Some(rt) = gated_rt() else { return };
     rt.block_on(async move {
-        let pool = Pool::new(
+        let opts = ConnectOptions::new(
             &env("DM_HOST", "127.0.0.1"),
             env("DM_PORT", "5236").parse().unwrap_or(5236),
             &env("DM_USER", "SYSDBA"),
             &env("DM_PASS", "SYSDBA001"),
+            )
+            .auto_commit(true);
+        let pool = Pool::new(
+            opts,
             PoolConfig {
                 min_idle: 0,
                 max_size: 2,
@@ -240,5 +245,118 @@ fn async_compressed_session_roundtrip() {
         assert_eq!(row.get_i32(0).unwrap(), 50);
         assert_eq!(row.get_str(1).unwrap().len(), 100);
         let _ = c.execute("DROP TABLE DM_RT_ACMP").await;
+    });
+}
+
+/// go-dm gap #1: a parameterized SELECT must be FETCH-paginated like a
+/// parameter-less one. The BIND_EXEC2 frame was sent with an all-zero opts
+/// area (maxRows = 0), so the server finished the statement after the
+/// inline batch and only 1 of 5000 rows came back.
+#[test]
+fn parameterized_select_is_paginated() {
+    let Some(rt) = gated_rt() else { return };
+    rt.block_on(async move {
+        let mut c = connect().await.expect("connect");
+        for _ in 0..2 {
+            let rs = c
+                .query_with_params(
+                    "SELECT LEVEL, LEVEL*2 FROM DUAL CONNECT BY LEVEL <= ?",
+                    &[&5000i32],
+                )
+                .await
+                .expect("parameterized select");
+            assert_eq!(rs.rows.len(), 5000, "every row must be fetched");
+            for (i, row) in rs.into_iter().enumerate() {
+                let l: i32 = row.get(0).unwrap();
+                let d: i32 = row.get(1).unwrap();
+                assert_eq!(l, (i + 1) as i32, "LEVEL at {i}");
+                assert_eq!(d, 2 * l, "LEVEL*2 at {i}");
+            }
+        }
+    });
+}
+
+/// go-dm gap #2: a query future dropped mid-flight (timeout!/select!/abort)
+/// leaves the frame stream undefined. The connection must be discarded:
+/// the bare client fails fast on its next use instead of reading leftover
+/// frames, and the pool never hands such a connection out again.
+#[test]
+fn cancelled_query_discards_connection() {
+    let Some(rt) = gated_rt() else { return };
+    rt.block_on(async move {
+        // Bare client.
+        let mut c = connect().await.expect("connect");
+        let big = "SELECT LEVEL, LEVEL*2 FROM DUAL CONNECT BY LEVEL <= 20000";
+        tokio::select! {
+            r = c.query(big) => panic!("query finished before the cancel: {r:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+        }
+        let err = c.query("SELECT 1 FROM DUAL").await.expect_err("must fail fast");
+        assert!(err.to_string().contains("cancelled mid-flight"), "{err}");
+        assert!(c.query("SELECT 1 FROM DUAL").await.is_err(), "stays closed");
+
+        // Pool: abort a task in the middle of a large result set, then make
+        // sure the next borrower gets a sound connection.
+        let opts = ConnectOptions::new(
+            &env("DM_HOST", "127.0.0.1"),
+            env("DM_PORT", "5236").parse().unwrap_or(5236),
+            &env("DM_USER", "SYSDBA"),
+            &env("DM_PASS", "SYSDBA001"),
+        )
+        .auto_commit(true);
+        let pool = Pool::new(
+            opts.clone(),
+            PoolConfig { min_idle: 0, max_size: 1, ..Default::default() },
+        );
+        for _ in 0..3 {
+            let p = pool.clone();
+            let h = tokio::spawn(async move {
+                let mut c = p.get().await.expect("get");
+                c.query(big).await.map(|rs| rs.rows.len())
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            h.abort();
+            assert!(h.await.is_err(), "task was aborted mid-flight");
+
+            let mut c = pool.get().await.expect("get after abort");
+            let rs = c.query("SELECT 1 FROM DUAL").await.expect("sound connection");
+            assert_eq!(rs.first().unwrap().get_i32(0).unwrap(), 1);
+        }
+    });
+}
+
+/// go-dm gap #3: the pool creates every connection from `ConnectOptions`,
+/// so TLS / compression / timezone / schema / login-encryption settings
+/// reach pooled connections too. Observable through `auto_commit(false)`:
+/// a pooled INSERT must stay uncommitted.
+#[test]
+fn pool_honours_connect_options() {
+    let Some(rt) = gated_rt() else { return };
+    rt.block_on(async move {
+        let opts = ConnectOptions::new(
+            &env("DM_HOST", "127.0.0.1"),
+            env("DM_PORT", "5236").parse().unwrap_or(5236),
+            &env("DM_USER", "SYSDBA"),
+            &env("DM_PASS", "SYSDBA001"),
+        )
+        .auto_commit(false)
+        .login_encrypt(true);
+        let pool = Pool::new(
+            opts.clone(),
+            PoolConfig { min_idle: 0, max_size: 1, ..Default::default() },
+        );
+        let mut c = pool.get().await.expect("get");
+        c.execute("CREATE TABLE DM_RT_OPTS (ID INT)").await.expect("ddl");
+        c.execute("INSERT INTO DM_RT_OPTS VALUES (1)").await.expect("insert");
+
+        // Another session must not see the row.
+        let other = Client::connect_with(&opts).await.expect("second session");
+        let mut other = other;
+        let rs = other.query("SELECT COUNT(*) FROM DM_RT_OPTS").await.expect("count");
+        let n: i32 = rs.first().unwrap().get_i32(0).unwrap();
+        assert_eq!(n, 0, "pooled connection committed despite auto_commit(false)");
+
+        c.rollback().await.expect("rollback");
+        let _ = c.execute("DROP TABLE DM_RT_OPTS").await;
     });
 }

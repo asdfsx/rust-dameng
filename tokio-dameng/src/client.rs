@@ -163,6 +163,27 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
 }
 use dameng_protocol::Row;
 
+/// Guard for every wire-touching operation on `Client`.
+///
+/// A tokio future dropped before it completes (`timeout!`, `select!`, task
+/// abort) leaves the frame stream mid-response and `in_flight` set. The next
+/// public operation then fails fast and destroys the connection instead of
+/// reading leftover frames, and the pool never hands the connection out
+/// again. Internal code must call the unguarded `*_inner` functions — the
+/// flag is only meaningful at the public boundary, where a set flag can
+/// only mean "a previous operation was dropped".
+macro_rules! wire_op {
+    ($self:ident, $body:expr) => {{
+        if let Err(e) = $self.check_abandoned().await {
+            return Err(e);
+        }
+        $self.in_flight = true;
+        let r = $body;
+        $self.in_flight = false;
+        r
+    }};
+}
+
 /// A stream that can be either plain TCP or TLS-wrapped.
 enum Stream {
     Tcp(TcpStream),
@@ -278,6 +299,11 @@ pub struct Client {
     /// once, then reused by every direct query — saves the allocate/free
     /// round trips per query (2 of 4 frames/query with per-query allocation).
     pub(crate) pooled_stmt: Option<u32>,
+    /// True between the start and the end of a public wire operation (see
+    /// `wire_op!`). Observed set at the start of an operation, it means a
+    /// previous future was dropped mid-flight and the connection must be
+    /// discarded.
+    pub(crate) in_flight: bool,
     /// Per-row affected counts from the most recent batch execution.
     pub last_update_counts: Vec<i64>,
     /// Set by pool release when the connection was returned with an open
@@ -321,6 +347,7 @@ impl Client {
             db_timezone: 0,
             last_out_params: Vec::new(),
             pooled_stmt: None,
+            in_flight: false,
             server_msg_version: 0,
             server_crc_mode: 0,
             last_update_counts: Vec::new(),
@@ -335,6 +362,24 @@ impl Client {
             pstmt_cache: std::collections::HashMap::new(),
             pstmt_order: std::collections::VecDeque::new(),
         }
+    }
+
+    /// Fail fast and destroy the connection when a previous operation was
+    /// dropped mid-flight: the frame stream is in an undefined state and
+    /// cannot be resynchronized (same policy as the Go driver's context
+    /// cancel — the connection is closed, never reused).
+    async fn check_abandoned(&mut self) -> Result<()> {
+        if !self.in_flight {
+            return Ok(());
+        }
+        if let Some(s) = self.stream.as_mut() {
+            s.kill().await;
+        }
+        self.state = State::Closed;
+        self.in_flight = false;
+        Err(Error::ConnectionFailed(
+            "previous operation was cancelled mid-flight; connection discarded".to_string(),
+        ))
     }
 
     pub async fn connect(&mut self, username: &str, password: &str) -> Result<()> {
@@ -440,7 +485,7 @@ impl Client {
         // The server numbers statements from 0 — but FETCH cannot route
         // statement 0 (frame handle 0 = "no statement" → -2002). Burn one
         // allocation so every real statement gets a non-zero id.
-        match self.allocate_statement().await {
+        match self.allocate_statement_inner().await {
             Ok(id) => log::info!("warmup statement allocated: {}", id),
             Err(e) => log::warn!("warmup allocation failed: {}", e),
         }
@@ -561,6 +606,10 @@ impl Client {
     /// Begin a new transaction by first committing any pending changes,
     /// then disabling auto-commit on the client side.
     pub async fn begin(&mut self) -> Result<()> {
+        wire_op!(self, self.begin_inner().await)
+    }
+
+    async fn begin_inner(&mut self) -> Result<()> {
         if !matches!(self.state, State::Ready) {
             return Err(Error::NotConnected);
         }
@@ -571,6 +620,10 @@ impl Client {
 
     /// Allocate a new statement handle from the server.
     pub async fn allocate_statement(&mut self) -> Result<u32> {
+        wire_op!(self, self.allocate_statement_inner().await)
+    }
+
+    async fn allocate_statement_inner(&mut self) -> Result<u32> {
         // Allow Authenticating: the connect warmup allocation runs before
         // the session flips to Ready.
         if self.state == State::Closed {
@@ -646,7 +699,7 @@ impl Client {
         // Allocate: msg 3 (readBaseColName flag in the frame opts, empty
         // body) — the server echoes the new statement id at frame offset 0
         // of the response (dm-pure session_query model).
-        let stmt_id = self.allocate_statement().await?;
+        let stmt_id = self.allocate_statement_inner().await?;
 
         // Prepare: EXEC(5) bound to the allocated id.
         let exec = ExecMessage::new(sql, 0);
@@ -659,14 +712,18 @@ impl Client {
                 String::from_utf8_lossy(&exec_payload)
             )));
         }
-        let meta = dameng_protocol::message::exec::PrepareMeta::from_bytes(&exec_payload);
+        let meta = dameng_protocol::message::exec::PrepareMeta::from_frame(
+            &exec_frame.header_area,
+            &exec_payload,
+            self.server_encoding,
+        );
 
         // Cache with LRU eviction (free the victim server-side, best effort).
         while self.pstmt_cache.len() >= Self::PSTMT_CACHE_CAP {
             match self.pstmt_order.pop_front() {
                 Some(old_key) => {
                     if let Some((old_id, _)) = self.pstmt_cache.remove(&old_key) {
-                        let _ = self.free_statement(old_id).await;
+                        let _ = self.free_statement_inner(old_id).await;
                     }
                 }
                 None => break,
@@ -681,6 +738,10 @@ impl Client {
 
     /// Free a statement handle.
     pub async fn free_statement(&mut self, stmt_id: u32) -> Result<()> {
+        wire_op!(self, self.free_statement_inner(stmt_id).await)
+    }
+
+    async fn free_statement_inner(&mut self, stmt_id: u32) -> Result<()> {
         if !matches!(self.state, State::Ready) {
             return Err(Error::NotConnected);
         }
@@ -699,6 +760,10 @@ impl Client {
 
     /// Prepare a SQL statement on the server.
     pub async fn prepare(&mut self, stmt_id: u32, sql: &str) -> Result<()> {
+        wire_op!(self, self.prepare_inner(stmt_id, sql).await)
+    }
+
+    async fn prepare_inner(&mut self, stmt_id: u32, sql: &str) -> Result<()> {
         if !matches!(self.state, State::Ready) {
             return Err(Error::NotConnected);
         }
@@ -739,6 +804,14 @@ impl Client {
         sql: &str,
         params: &[&dyn dameng_types::ToDmValue],
     ) -> Result<u64> {
+        wire_op!(self, self.execute_with_params_inner(sql, params).await)
+    }
+
+    async fn execute_with_params_inner(
+        &mut self,
+        sql: &str,
+        params: &[&dyn dameng_types::ToDmValue],
+    ) -> Result<u64> {
         if !matches!(self.state, State::Ready) {
             return Err(Error::NotConnected);
         }
@@ -770,6 +843,14 @@ impl Client {
         sql: &str,
         params: &[&dyn dameng_types::ToDmValue],
     ) -> Result<ResultSet> {
+        wire_op!(self, self.query_with_params_inner(sql, params).await)
+    }
+
+    async fn query_with_params_inner(
+        &mut self,
+        sql: &str,
+        params: &[&dyn dameng_types::ToDmValue],
+    ) -> Result<ResultSet> {
         if !matches!(self.state, State::Ready) {
             return Err(Error::NotConnected);
         }
@@ -789,7 +870,7 @@ impl Client {
         sql: &str,
     ) -> Result<u64> {
         if params.is_empty() {
-            return self.execute(sql).await;
+            return self.execute_inner(sql).await;
         }
 
         let (stmt_id, meta) = self.acquire_prepared(sql).await?;
@@ -801,7 +882,7 @@ impl Client {
         let bind_exec2 = BindExec2Message::new(self.auto_commit, false, bind_params);
         self.write_all(&bind_exec2.encode_frame(stmt_id)).await?;
 
-        let rs = self.read_exec_response(false).await?;
+        let rs = self.read_exec_response(false, &[]).await?;
 
         if self.auto_commit {
             self.do_commit().await?;
@@ -816,6 +897,14 @@ impl Client {
     /// supported in batch mode — use single executes for those (Go splits the
     /// batch the same way, a.go:414-440).
     pub async fn execute_batch(
+        &mut self,
+        sql: &str,
+        rows: Vec<Vec<dameng_protocol::message::BindParam>>,
+    ) -> Result<Vec<i64>> {
+        wire_op!(self, self.execute_batch_inner(sql, rows).await)
+    }
+
+    async fn execute_batch_inner(
         &mut self,
         sql: &str,
         rows: Vec<Vec<dameng_protocol::message::BindParam>>,
@@ -838,7 +927,7 @@ impl Client {
         msg.batch_rows = rows;
         self.write_all(&msg.encode_frame(stmt_id)).await?;
 
-        let rs = self.read_exec_response(false).await?;
+        let rs = self.read_exec_response(false, &[]).await?;
 
         if self.auto_commit {
             self.do_commit().await?;
@@ -858,14 +947,15 @@ impl Client {
         params: &[dameng_protocol::message::BindParam],
         sql: &str,
     ) -> Result<ResultSet> {
-        // Parameter-less SELECTs use the direct-exec flow (allocate →
-        // EXEC(5) with the SQL in the body → FETCH loop): BIND_EXEC2 result
-        // sets are not FETCH-addressable on DM8 8.1.2.x (fetch yields -2002
-        // "SQL statement not prepared" — verified by wire capture against
-        // dm-pure, whose parameter-less queries never take the bind path).
+        // Parameter-less SELECTs take the direct-exec flow (allocate →
+        // EXEC(5) with the SQL in the body → FETCH loop): no prepare round
+        // trip, same as dm-pure. Parameterized ones continue below with
+        // prepare + BIND_EXEC2; that result set is FETCH-paginated too —
+        // provided the execution options (maxRows = INT64_MAX) are in the
+        // frame header, which `encode_frame` guarantees.
 
         if params.is_empty() {
-            return self.query(sql).await;
+            return self.query_inner(sql).await;
         }
 
         let (stmt_id, meta) = self.acquire_prepared(sql).await?;
@@ -874,9 +964,11 @@ impl Client {
         self.stream_lob_params(stmt_id, &params).await?;
 
         let bind_params = self.clear_off_row_placeholders(&params);
-        // SELECT: maxRows must be i64::MAX — with max_rows=0 the server
-        // finishes the statement after the first inline batch and FETCH
-        // fails with -2002 "unprepared" (dm-pure sends i64::MAX too).
+        // The execution options (maxRows = INT64_MAX) live in the frame
+        // header opts area. `encode_payload` + `build_message` sends an
+        // all-zero opts area (maxRows = 0 on the wire): the server then
+        // finishes the statement after the inline batch and FETCH fails
+        // with -2002 — the parameterized SELECT returned a single row.
         let bind_exec2 = dameng_protocol::message::bind::BindExec2Message::with_pagination(
             self.auto_commit,
             true,
@@ -884,9 +976,9 @@ impl Client {
             i64::MAX,
             bind_params,
        );
-        self.write_all(&build_message(BIND_EXEC2, stmt_id, &bind_exec2.encode_payload())).await?;
+        self.write_all(&bind_exec2.encode_frame(stmt_id)).await?;
 
-        let mut rs = self.read_exec_response(true).await?;
+        let mut rs = self.read_exec_response(true, &meta.columns).await?;
         // BIND_EXEC2 SELECT: FETCH uses the allocated statement id as the
         // cursor; keep fetching until the server returns an empty batch.
         rs.cursor_id = stmt_id as i16;
@@ -971,11 +1063,16 @@ impl Client {
     ) -> Result<ResultSet> {
         if params.is_empty() {
             if has_result_set {
-                return self.query(sql).await;
+                return self.query_inner(sql).await;
             } else {
-                self.execute(sql).await?;
+                self.execute_inner(sql).await?;
                 return Ok(ResultSet::new());
             }
+        }
+        if has_result_set {
+            // Prepared statement + FETCH pagination (the session-handle
+            // route below only returns the inline batch).
+            return self.do_query_with_params(params, sql).await;
         }
 
         let stmt_id = self.handle;
@@ -997,16 +1094,12 @@ impl Client {
         self.stream_lob_params(stmt_id, params).await?;
 
         let bind_params = self.clear_off_row_placeholders(params);
-        let bind_exec2 = BindExec2Message::new(self.auto_commit, has_result_set, bind_params);
+        let bind_exec2 = BindExec2Message::new(self.auto_commit, false, bind_params);
         self.write_all(&bind_exec2.encode_frame(stmt_id)).await?;
 
-        let rs = self.read_exec_response(has_result_set).await?;
+        let rs = self.read_exec_response(false, &[]).await?;
 
-        // NOTE: BIND_EXEC2 result sets are not FETCH-addressable on DM8
-        // 8.1.2.x (FETCH answers -2002 "SQL statement not prepared"), so
-        // this route returns the inline batch only. Parameter-less SELECTs
-        // route through query() which paginates via FETCH.
-        if self.auto_commit && !has_result_set {
+        if self.auto_commit {
             self.do_commit().await?;
         }
 
@@ -1017,6 +1110,10 @@ impl Client {
     /// Use for DML: INSERT, UPDATE, DELETE, CREATE, DROP, COMMIT, ROLLBACK.
     /// When auto_commit is true (default), a COMMIT is sent after each statement.
     pub async fn execute(&mut self, sql: &str) -> Result<u64> {
+        wire_op!(self, self.execute_inner(sql).await)
+    }
+
+    async fn execute_inner(&mut self, sql: &str) -> Result<u64> {
         if !matches!(self.state, State::Ready) {
             return Err(Error::NotConnected);
         }
@@ -1031,7 +1128,7 @@ impl Client {
         self.write_all(&frame_bytes).await?;
 
         // Parse the response to get actual affected row count
-        let rs = self.read_exec_response(false).await?;
+        let rs = self.read_exec_response(false, &[]).await?;
 
         // DM server doesn't auto-commit by default. When auto_commit is true,
         // send a COMMIT after each statement to match the expected behavior.
@@ -1044,6 +1141,10 @@ impl Client {
 
     /// Execute a SQL SELECT query and return the result set.
     pub async fn query(&mut self, sql: &str) -> Result<ResultSet> {
+        wire_op!(self, self.query_inner(sql).await)
+    }
+
+    async fn query_inner(&mut self, sql: &str) -> Result<ResultSet> {
         if !matches!(self.state, State::Ready) {
             return Err(Error::NotConnected);
         }
@@ -1058,7 +1159,7 @@ impl Client {
         // (allocate + EXEC + FETCH + free).
         let stmt_id = match self.pooled_stmt.take() {
             Some(id) => id,
-            None => self.allocate_statement().await?,
+            None => self.allocate_statement_inner().await?,
         };
 
         let mut opts = [0u8; 44];
@@ -1074,10 +1175,10 @@ impl Client {
         let bytes = frame.encode_with_payload(&body);
         self.write_all(&bytes).await?;
 
-        let mut rs = match self.read_exec_response(true).await {
+        let mut rs = match self.read_exec_response(true, &[]).await {
             Ok(r) => r,
             Err(e) => {
-                let _ = self.free_statement(stmt_id).await;
+                let _ = self.free_statement_inner(stmt_id).await;
                 return Err(e);
             }
         };
@@ -1087,7 +1188,7 @@ impl Client {
         if let Err(e) = self.fetch_all_batches(&mut rs).await {
             // The handle may be in an undefined state after a mid-stream
             // failure — release it instead of pooling.
-            let _ = self.free_statement(stmt_id).await;
+            let _ = self.free_statement_inner(stmt_id).await;
             return Err(e);
         }
         // Return the handle to the pool (go-dm stmtPool): the result is
@@ -1110,7 +1211,7 @@ impl Client {
             // response — its FETCH then answers -2002 "unprepared". That
             // means the result is complete, not an error (dm-pure treats
             // retcodes 111/100 at the pagination boundary the same way).
-            match self.fetch_more(rs, before, 65535).await {
+            match self.fetch_more_inner(rs, before, 65535).await {
                 Ok(_) => {}
                 Err(Error::QueryFailed(msg))
                     if msg.contains("-2002") || msg.contains("-7003") =>
@@ -1140,6 +1241,15 @@ impl Client {
     /// # Returns
     /// The total row count in the result set (from the server).
     pub async fn fetch_more(
+        &mut self,
+        result_set: &mut ResultSet,
+        start_row: usize,
+        _prefetch_bytes: i32,
+    ) -> Result<u64> {
+        wire_op!(self, self.fetch_more_inner(result_set, start_row, _prefetch_bytes).await)
+    }
+
+    async fn fetch_more_inner(
         &mut self,
         result_set: &mut ResultSet,
         start_row: usize,
@@ -1197,6 +1307,10 @@ impl Client {
 
     /// Send a READY keepalive and read the ACK.
     pub async fn ready(&mut self) -> Result<()> {
+        wire_op!(self, self.ready_inner().await)
+    }
+
+    async fn ready_inner(&mut self) -> Result<()> {
         if !matches!(self.state, State::Ready) {
             return Err(Error::NotConnected);
         }
@@ -1236,6 +1350,10 @@ impl Client {
 
     /// Commit the current transaction and re-enable auto-commit.
     pub async fn commit(&mut self) -> Result<()> {
+        wire_op!(self, self.commit_inner().await)
+    }
+
+    async fn commit_inner(&mut self) -> Result<()> {
         self.do_commit().await?;
         self.auto_commit = true;
         self.in_trx = false;
@@ -1247,6 +1365,10 @@ impl Client {
 
     /// Rollback the current transaction and re-enable auto-commit.
     pub async fn rollback(&mut self) -> Result<()> {
+        wire_op!(self, self.rollback_inner().await)
+    }
+
+    async fn rollback_inner(&mut self) -> Result<()> {
         self.in_trx = false;
         let rollback = RollbackMessage;
         let payload = rollback.encode_payload();
@@ -1276,6 +1398,10 @@ impl Client {
     /// Sends a SET_ISOLATION (type 52) message to the DM server.
     /// Supported levels: ReadUncommitted, ReadCommitted, RepeatableRead, Serializable.
     pub async fn set_isolation(&mut self, level: IsolationLevel) -> Result<()> {
+        wire_op!(self, self.set_isolation_inner(level).await)
+    }
+
+    async fn set_isolation_inner(&mut self, level: IsolationLevel) -> Result<()> {
         if !matches!(self.state, State::Ready) {
             return Err(Error::NotConnected);
         }
@@ -1299,7 +1425,10 @@ impl Client {
         self.isolation_level
     }
 
-    async fn read_exec_response(&mut self, has_result_set: bool) -> Result<ResultSet> {
+    /// `columns` — the statement's result columns when already known from
+    /// the PREPARE response (parameterized statements); the BIND_EXEC2 data
+    /// frame then carries rows only.
+    async fn read_exec_response(&mut self, has_result_set: bool, columns: &[Column]) -> Result<ResultSet> {
         if has_result_set {
             // SELECT response sequence (dm-pure-verified): the server answers
             // EXEC with short ACK notice frames (187, body ≤ 30) followed by
@@ -1310,11 +1439,8 @@ impl Client {
             // cursor where the inline batch stopped, so no row is lost or
             // duplicated (the fetch loop below keeps one FETCH = one
             // response frame in lockstep).
-            let mut columns: Vec<Column> = Vec::new();
-            let mut rows: Vec<Row> = Vec::new();
-            let mut total_row_count: u64 = 0;
             let mut seen = 0u32;
-            loop {
+            let fr = loop {
                 let (frame, payload) = self.read_message().await?;
                 if frame.response_code < 0 {
                     let mut error_detail = format!("response_code={}", frame.response_code);
@@ -1343,24 +1469,26 @@ impl Client {
                     }
                     continue;
                 }
-                let fr = FetchResponse::from_wire(
+                break FetchResponse::from_wire(
                     &frame.header_area,
                     &payload,
-                    &[], // descriptors come with the frame; col_count adapts
+                    columns, // rows-only frames use the prepared columns
                     self.server_encoding,
                 )
                 .map_err(Error::Protocol)?;
-                columns = fr.columns;
-                rows = fr.rows;
-                total_row_count = fr.total_row_count.max(0) as u64;
-                if rows.is_empty() && columns.is_empty() {
-                    return Err(Error::ConnectionFailed(
-                        "EXEC data frame yielded no rows or columns".to_string(),
-                    ));
-                }
-                break;
+            };
+            if fr.rows.is_empty() && fr.columns.is_empty() && columns.is_empty() {
+                return Err(Error::ConnectionFailed(
+                    "EXEC data frame yielded no rows or columns".to_string(),
+                ));
             }
-            return Ok(ResultSet::with_data(columns, rows, 0, total_row_count));
+            let columns = if fr.columns.is_empty() { columns.to_vec() } else { fr.columns };
+            return Ok(ResultSet::with_data(
+                columns,
+                fr.rows,
+                0,
+                fr.total_row_count.max(0) as u64,
+            ));
         }
 
         // DML: a single response frame (cmd=0 carries affected rows).
@@ -1571,6 +1699,10 @@ impl Client {
     /// that produced it is committed. In that case, disable auto_commit before
     /// calling this method.
     pub async fn read_lob(&mut self, locator: &dameng_types::LobLocator) -> Result<Vec<u8>> {
+        wire_op!(self, self.read_lob_inner(locator).await)
+    }
+
+    async fn read_lob_inner(&mut self, locator: &dameng_types::LobLocator) -> Result<Vec<u8>> {
         if !matches!(self.state, State::Ready) {
             return Err(Error::NotConnected);
         }
@@ -1650,6 +1782,10 @@ impl Client {
     /// Server-side LOB state is reclaimed per transaction/session.
     #[deprecated(note = "no LOBFREE opcode exists in the DM protocol")]
     pub async fn free_lob(&mut self, _locator: &dameng_types::LobLocator) -> Result<()> {
+        wire_op!(self, self.free_lob_inner(_locator).await)
+    }
+
+    async fn free_lob_inner(&mut self, _locator: &dameng_types::LobLocator) -> Result<()> {
         Ok(())
     }
 
@@ -1658,6 +1794,10 @@ impl Client {
     /// Sends a CLOSE message to release server resources,
     /// then shuts down the TCP connection.
     pub async fn close(&mut self) -> Result<()> {
+        wire_op!(self, self.close_inner().await)
+    }
+
+    async fn close_inner(&mut self) -> Result<()> {
         if !matches!(self.state, State::Ready) {
             return Ok(());
         }

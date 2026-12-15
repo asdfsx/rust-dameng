@@ -270,3 +270,24 @@ fn compressed_session_roundtrip() {
     assert_eq!(row.get_str(1).unwrap().len(), 100);
     let _ = c.execute("DROP TABLE DM_RT_CMP");
 }
+
+/// go-dm gap #1: a parameterized SELECT is FETCH-paginated like a
+/// parameter-less one. The BIND_EXEC2 data frame carries rows only (the
+/// columns come from the PREPARE response) and used to be parsed as a DML
+/// acknowledgement, so 0 rows came back.
+#[test]
+fn parameterized_select_is_paginated() {
+    let Some(mut c) = gated() else { return };
+    let rs = c
+        .query_with_params(
+            "SELECT LEVEL, LEVEL*2 FROM DUAL CONNECT BY LEVEL <= ?",
+            &[&5000i32],
+        )
+        .expect("parameterized select");
+    assert_eq!(rs.rows.len(), 5000, "every row must be fetched");
+    for (i, row) in rs.rows.iter().enumerate() {
+        let l = row.get_i32(0).unwrap();
+        assert_eq!(l, (i + 1) as i32, "LEVEL at {i}");
+        assert_eq!(row.get_i32(1).unwrap(), 2 * l, "LEVEL*2 at {i}");
+    }
+}

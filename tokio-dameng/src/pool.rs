@@ -7,10 +7,12 @@
 //! # Example
 //!
 //! ```no_run
+//! use tokio_dameng::config::ConnectOptions;
 //! use tokio_dameng::pool::{Pool, PoolConfig};
 //!
 //! # async fn run() {
-//! let pool = Pool::new("127.0.0.1", 5236, "SYSDBA", "SYSDBA", PoolConfig::default());
+//! let opts = ConnectOptions::new("127.0.0.1", 5236, "SYSDBA", "SYSDBA");
+//! let pool = Pool::new(opts, PoolConfig::default());
 //! let mut conn = pool.get().await.unwrap();
 //! let rs = conn.query("SELECT 1 FROM DUAL").await.unwrap();
 //! drop(conn); // Returns connection to pool
@@ -23,6 +25,7 @@ use tokio::sync::Semaphore;
 use tokio::time::{timeout, Duration};
 
 use crate::client::Client;
+use crate::config::ConnectOptions;
 use crate::error::{Error, Result};
 
 /// A checked-out connection from the pool.
@@ -123,6 +126,14 @@ impl Drop for PooledConnection {
         // rolls them back and restores auto-commit before reuse (mirrors
         // database/sql pinning a conn while a Tx is open).
         if let Some(mut conn) = self.conn.take() {
+            // An operation was dropped mid-flight on this connection
+            // (timeout!/select!/abort): the frame stream is undefined, so
+            // the connection is discarded — dropping it closes the socket
+            // and the server session; it is never handed out again.
+            if conn.in_flight {
+                self.semaphore.add_permits(1);
+                return;
+            }
             if conn.in_trx {
                 conn.needs_reset = true;
             }
@@ -169,26 +180,44 @@ impl Default for PoolConfig {
 #[derive(Clone)]
 pub struct Pool {
     config: PoolConfig,
-    host: String,
-    port: u16,
-    user: String,
-    pass: String,
+    /// Options every pooled connection is created with (TLS, compression,
+    /// timezone, schema, charset, login encryption...).
+    opts: ConnectOptions,
     semaphore: Arc<Semaphore>,
     idle: Arc<StdMutex<Vec<Client>>>,
 }
 
+/// Owns a pool slot between `Semaphore::acquire` and the hand-out of a
+/// `PooledConnection`; gives the slot back when dropped before `disarm`.
+struct PermitReservation {
+    semaphore: Arc<Semaphore>,
+    armed: bool,
+}
+
+impl PermitReservation {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PermitReservation {
+    fn drop(&mut self) {
+        if self.armed {
+            self.semaphore.add_permits(1);
+        }
+    }
+}
+
 impl Pool {
-    /// Create a new connection pool.
-    pub fn new(host: &str, port: u16, user: &str, pass: &str, config: PoolConfig) -> Self {
+    /// Create a new connection pool. Every connection it creates uses
+    /// `opts` in full (`Client::connect_with`).
+    pub fn new(opts: ConnectOptions, config: PoolConfig) -> Self {
         let semaphore = Arc::new(Semaphore::new(config.max_size));
         let idle = Arc::new(StdMutex::new(Vec::new()));
 
         Self {
             config,
-            host: host.to_string(),
-            port,
-            user: user.to_string(),
-            pass: pass.to_string(),
+            opts,
             semaphore,
             idle,
         }
@@ -210,9 +239,14 @@ impl Pool {
             }
         };
 
-        // Forget the permit so it doesn't auto-release when dropped at end of this function.
-        // We will manually add_permits(1) in PooledConnection::Drop instead.
+        // The permit itself is forgotten so it is never auto-released: the
+        // slot belongs to the PooledConnection once handed out, and its
+        // Drop gives it back. Until then this reservation owns the slot — if
+        // `get()` is cancelled (health probe, connect) it releases it on
+        // drop instead of leaking pool capacity.
         std::mem::forget(permit);
+        let mut reservation =
+            PermitReservation { semaphore: self.semaphore.clone(), armed: true };
 
         // Try to get an idle connection - drop guard before any await
         let mut idle_conn = {
@@ -226,11 +260,12 @@ impl Pool {
             // borrower never inherits (or commits) previous work.
             if conn.needs_reset {
                 let _ = conn.rollback().await;
-                conn.auto_commit = true;
+                conn.auto_commit = self.opts.auto_commit;
                 conn.needs_reset = false;
             }
             // Check if connection is still healthy (guard already dropped)
             if conn.query("SELECT 1 FROM DUAL").await.is_ok() {
+                reservation.disarm();
                 return Ok(PooledConnection {
                     conn: Some(conn),
                     semaphore: self.semaphore.clone(),
@@ -241,15 +276,16 @@ impl Pool {
         }
 
         // Create a new connection
-        let mut conn = Client::new(&self.host, self.port);
-        conn.connect(&self.user, &self.pass).await?;
+        let conn = Client::connect_with(&self.opts).await?;
 
+        reservation.disarm();
         Ok(PooledConnection {
             conn: Some(conn),
             semaphore: self.semaphore.clone(),
             return_to_pool: Some(self.idle.clone()),
         })
     }
+
 
     /// Get the maximum pool size.
     pub fn max_size(&self) -> usize {
@@ -265,8 +301,8 @@ impl Pool {
 impl std::fmt::Debug for Pool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Pool")
-            .field("host", &self.host)
-            .field("port", &self.port)
+            .field("host", &self.opts.host)
+            .field("port", &self.opts.port)
             .field("max_size", &self.config.max_size)
             .field("min_idle", &self.config.min_idle)
             .field("available_permits", &self.available_permits())
@@ -288,14 +324,14 @@ mod tests {
 
     #[test]
     fn test_pool_new() {
-        let pool = Pool::new("127.0.0.1", 5236, "SYSDBA", "SYSDBA", PoolConfig::default());
+        let pool = Pool::new(ConnectOptions::new("127.0.0.1", 5236, "SYSDBA", "SYSDBA"), PoolConfig::default());
         assert_eq!(pool.max_size(), 10);
         assert!(pool.available_permits() > 0);
     }
 
     #[test]
     fn test_pool_clone() {
-        let pool = Pool::new("127.0.0.1", 5236, "SYSDBA", "SYSDBA", PoolConfig::default());
+        let pool = Pool::new(ConnectOptions::new("127.0.0.1", 5236, "SYSDBA", "SYSDBA"), PoolConfig::default());
         let pool2 = pool.clone();
         assert_eq!(pool.max_size(), pool2.max_size());
     }

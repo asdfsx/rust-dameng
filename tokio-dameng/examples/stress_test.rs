@@ -6,6 +6,7 @@
 
 use std::time::Instant;
 use tokio::task::JoinSet;
+use tokio_dameng::config::ConnectOptions;
 use tokio_dameng::{Pool, PoolConfig};
 
 #[tokio::main]
@@ -29,7 +30,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         idle_check_interval: std::time::Duration::from_secs(30),
     };
 
-    let pool = Pool::new(&host, port, &user, &pass, config);
+    let opts = ConnectOptions::new(&host, port, &user, &pass).auto_commit(true);
+    let pool = Pool::new(opts, config);
     println!("Pool created (max_size={})", pool.max_size());
 
     // Test 1: Sequential queries
