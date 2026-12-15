@@ -115,7 +115,6 @@ fn pool_release_resets_uncommitted_transaction_state() {
         let pool = Pool::new(
             opts,
             PoolConfig {
-                min_idle: 0,
                 max_size: 2,
                 wait_timeout: std::time::Duration::from_secs(5),
                 ..Default::default()
@@ -306,7 +305,7 @@ fn cancelled_query_discards_connection() {
         .auto_commit(true);
         let pool = Pool::new(
             opts.clone(),
-            PoolConfig { min_idle: 0, max_size: 1, ..Default::default() },
+            PoolConfig { max_size: 1, ..Default::default() },
         );
         for _ in 0..3 {
             let p = pool.clone();
@@ -343,7 +342,7 @@ fn pool_honours_connect_options() {
         .login_encrypt(true);
         let pool = Pool::new(
             opts.clone(),
-            PoolConfig { min_idle: 0, max_size: 1, ..Default::default() },
+            PoolConfig { max_size: 1, ..Default::default() },
         );
         let mut c = pool.get().await.expect("get");
         c.execute("CREATE TABLE DM_RT_OPTS (ID INT)").await.expect("ddl");
@@ -378,5 +377,100 @@ fn server_error_is_structured() {
             tokio_dameng::Error::ServerError(se) => assert_eq!(se.code, -2106),
             other => panic!("expected ServerError, got {other:?}"),
         }
+    });
+}
+
+/// Session id of the connection running this query: the statement text itself
+/// carries the marker, so `V$SESSIONS.SQL_TEXT` identifies our own session.
+async fn own_session_id(c: &mut tokio_dameng::pool::PooledConnection, marker: &str) -> i64 {
+    let sql = format!("SELECT SESS_ID FROM V$SESSIONS WHERE SQL_TEXT LIKE '%{marker}%'");
+    let rs = c.query(&sql).await.expect("session id query");
+    let sid: i64 = rs.first().unwrap().get(0).expect("SESS_ID");
+    sid
+}
+
+/// Close another session's server process from a separate connection.
+async fn close_session(sid: i64) {
+    let mut killer = connect().await.expect("killer connect");
+    killer.execute(&format!("CALL SP_CLOSE_SESSION({sid})")).await.expect("close session");
+}
+
+fn single_pool(validate_after: Option<std::time::Duration>, max_lifetime: Option<std::time::Duration>) -> Pool {
+    let opts = ConnectOptions::new(
+        &env("DM_HOST", "127.0.0.1"),
+        env("DM_PORT", "5236").parse().unwrap_or(5236),
+        &env("DM_USER", "SYSDBA"),
+        &env("DM_PASS", "SYSDBA001"),
+    )
+    .auto_commit(true);
+    Pool::new(
+        opts,
+        PoolConfig { max_size: 1, validate_after, max_lifetime, ..Default::default() },
+    )
+}
+
+/// go-dm gap #4 (database/sql semantics): checkout does not probe, but a
+/// connection that was already dead when handed out is replaced and the
+/// first operation retried once, instead of the caller seeing the failure.
+#[test]
+fn dead_idle_connection_is_replaced_on_first_use() {
+    let Some(rt) = gated_rt() else { return };
+    rt.block_on(async move {
+        let pool = single_pool(None, None);
+        let marker = format!("DM_RT_MARK_{}{}", std::process::id(), "A");
+        let sid = {
+            let mut c = pool.get().await.expect("first get");
+            own_session_id(&mut c, &marker).await
+        };
+        assert_eq!(pool.idle_len(), 1, "connection returned to the pool");
+        close_session(sid).await;
+
+        let mut c = pool.get().await.expect("get after session kill");
+        let rs = c.query("SELECT 1 FROM DUAL").await.expect("retried on a fresh connection");
+        assert_eq!(rs.first().unwrap().get::<i32>(0).unwrap(), 1);
+        let new_sid = own_session_id(&mut c, &marker).await;
+        assert_ne!(new_sid, sid, "the dead connection must have been replaced");
+    });
+}
+
+/// A connection idle for at least `validate_after` is probed before checkout
+/// and recycled when the probe fails.
+#[test]
+fn idle_connection_is_probed_after_validate_after() {
+    let Some(rt) = gated_rt() else { return };
+    rt.block_on(async move {
+        let pool = single_pool(Some(std::time::Duration::ZERO), None);
+        let marker = format!("DM_RT_MARK_{}{}", std::process::id(), "B");
+        let sid = {
+            let mut c = pool.get().await.expect("first get");
+            own_session_id(&mut c, &marker).await
+        };
+        close_session(sid).await;
+
+        // The probe at checkout fails, so a new connection is established
+        // before anything is handed out.
+        let mut c = pool.get().await.expect("get after session kill");
+        let rs = c.query("SELECT 1 FROM DUAL").await.expect("query on a sound connection");
+        assert_eq!(rs.first().unwrap().get::<i32>(0).unwrap(), 1);
+        let new_sid = own_session_id(&mut c, &marker).await;
+        assert_ne!(new_sid, sid);
+    });
+}
+
+/// Connections older than `max_lifetime` are not handed out again.
+#[test]
+fn max_lifetime_recycles_connection() {
+    let Some(rt) = gated_rt() else { return };
+    rt.block_on(async move {
+        let pool = single_pool(None, Some(std::time::Duration::from_millis(1)));
+        let marker = format!("DM_RT_MARK_{}{}", std::process::id(), "C");
+        let sid = {
+            let mut c = pool.get().await.expect("first get");
+            own_session_id(&mut c, &marker).await
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let mut c = pool.get().await.expect("second get");
+        let new_sid = own_session_id(&mut c, &marker).await;
+        assert_ne!(new_sid, sid, "expired connection must be recycled");
     });
 }

@@ -59,7 +59,6 @@ async fn main() {
     let pool = Pool::new(
         opts,
         PoolConfig {
-            min_idle: 0,
             max_size: 2,
             wait_timeout: Duration::from_secs(5),
             ..Default::default()

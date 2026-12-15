@@ -376,6 +376,12 @@ impl Client {
         ServerError::from_frame(frame.response_code, payload, self.server_encoding)
     }
 
+    /// Whether the connection is gone (never established, closed, timed out
+    /// or failed on the network) and must not be used again.
+    pub(crate) fn is_closed(&self) -> bool {
+        matches!(self.state, State::Closed)
+    }
+
     async fn check_abandoned(&mut self) -> Result<()> {
         if !self.in_flight {
             return Ok(());
@@ -1545,8 +1551,15 @@ impl Client {
             }
             let stream = self.stream.as_mut().ok_or(Error::NotConnected)?;
             let mut tmp = vec![0u8; 65536];
-            let n = stream.read(&mut tmp).await?;
+            let n = match stream.read(&mut tmp).await {
+                Ok(n) => n,
+                Err(e) => {
+                    self.state = State::Closed;
+                    return Err(e.into());
+                }
+            };
             if n == 0 {
+                self.state = State::Closed;
                 return Err(Error::ConnectionFailed("connection closed".to_string()));
             }
             self.rx_buf.extend_from_slice(&tmp[..n]);
@@ -1579,12 +1592,18 @@ impl Client {
                     cs ^= b;
                 }
                 frame[19] = cs;
-                stream.write_all(&frame).await?;
+                if let Err(e) = stream.write_all(&frame).await {
+                    self.state = State::Closed;
+                    return Err(e.into());
+                }
                 return Ok(());
             }
         }
 
-        stream.write_all(&data).await?;
+        if let Err(e) = stream.write_all(data).await {
+            self.state = State::Closed;
+            return Err(e.into());
+        }
         Ok(())
     }
 

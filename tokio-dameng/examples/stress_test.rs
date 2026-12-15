@@ -23,11 +23,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Host: {}:{} User: {}", host, port, user);
 
     let config = PoolConfig {
-        min_idle: 2,
         max_size: 10,
         max_lifetime: Some(std::time::Duration::from_secs(300)),
         wait_timeout: std::time::Duration::from_secs(30),
-        idle_check_interval: std::time::Duration::from_secs(30),
+        validate_after: Some(std::time::Duration::from_secs(30)),
     };
 
     let opts = ConnectOptions::new(&host, port, &user, &pass).auto_commit(true);
