@@ -325,3 +325,110 @@ fn server_error_is_structured() {
         other => panic!("expected ServerError, got {other:?}"),
     }
 }
+
+/// go-dm gap #7 (batch 1): INTERVAL columns decode (they used to fail with
+/// "cannot decode column ... as str"), TIME renders as time only, BIT/int
+/// columns have a bool accessor. Expected texts are go-dm's
+/// `DmIntervalYM.String()` / `DmIntervalDT.String()` forms.
+#[test]
+fn interval_time_and_bool_columns_decode() {
+    let Some(mut c) = gated() else { return };
+    let _ = c.execute("DROP TABLE DM_RT_TYPES");
+    c.execute(
+        "CREATE TABLE DM_RT_TYPES (
+            YM  INTERVAL YEAR TO MONTH,
+            MO  INTERVAL MONTH,
+            DS  INTERVAL DAY TO SECOND,
+            DS3 INTERVAL DAY(3) TO SECOND(6),
+            DH  INTERVAL DAY TO HOUR,
+            HMS INTERVAL HOUR TO SECOND,
+            S   INTERVAL SECOND,
+            T   TIME,
+            T6  TIME(6),
+            B   BIT,
+            I   INT)",
+    )
+    .expect("create");
+    c.execute(
+        "INSERT INTO DM_RT_TYPES VALUES (
+            INTERVAL '1-2' YEAR TO MONTH, INTERVAL '14' MONTH,
+            INTERVAL '2 03:04:05.678901' DAY TO SECOND, INTERVAL '100 01:02:03.000004' DAY TO SECOND,
+            INTERVAL '3 05' DAY TO HOUR, INTERVAL '08:09:10' HOUR TO SECOND, INTERVAL '11' SECOND,
+            TIME '12:34:56', TIME '01:02:03.456789', 1, 7)",
+    )
+    .expect("insert positive");
+    c.execute(
+        "INSERT INTO DM_RT_TYPES VALUES (
+            INTERVAL '-1-2' YEAR TO MONTH, INTERVAL '-14' MONTH,
+            INTERVAL '-2 03:04:05.678901' DAY TO SECOND, INTERVAL '-100 01:02:03.000004' DAY TO SECOND,
+            INTERVAL '-3 05' DAY TO HOUR, INTERVAL '-08:09:10' HOUR TO SECOND, INTERVAL '-11' SECOND,
+            TIME '23:59:59', TIME '00:00:00.000001', 0, 0)",
+    )
+    .expect("insert negative");
+
+    let rs = c.query("SELECT * FROM DM_RT_TYPES ORDER BY B DESC").expect("select");
+    let texts: Vec<Vec<String>> = rs
+        .rows
+        .iter()
+        .map(|r| (0..11).map(|i| r.get_str(i).expect("text")).collect())
+        .collect();
+    assert_eq!(
+        texts[0],
+        vec![
+            "INTERVAL '01-02' YEAR(2) TO MONTH",
+            "INTERVAL '14' MONTH(2)",
+            "INTERVAL '02 03:04:05.678901' DAY(2) TO SECOND(6)",
+            "INTERVAL '100 01:02:03.000004' DAY(3) TO SECOND(6)",
+            "INTERVAL '03 05' DAY(2) TO HOUR",
+            "INTERVAL '08:09:10.000000' HOUR(2) TO SECOND(6)",
+            "INTERVAL '11.000000' SECOND(2, 6)",
+            "12:34:56",
+            "01:02:03.456789",
+            "1",
+            "7",
+        ]
+    );
+    assert_eq!(
+        texts[1],
+        vec![
+            "INTERVAL -'01-02' YEAR(2) TO MONTH",
+            "INTERVAL -'14' MONTH(2)",
+            "INTERVAL -'02 03:04:05.678901' DAY(2) TO SECOND(6)",
+            "INTERVAL -'100 01:02:03.000004' DAY(3) TO SECOND(6)",
+            "INTERVAL -'03 05' DAY(2) TO HOUR",
+            "INTERVAL -'08:09:10.000000' HOUR(2) TO SECOND(6)",
+            "INTERVAL -'11.000000' SECOND(2, 6)",
+            "23:59:59",
+            "00:00:00.000001",
+            "0",
+            "0",
+        ]
+    );
+
+    let (pos, neg) = (&rs.rows[0], &rs.rows[1]);
+    let ym = pos.get_interval_ym(0).expect("ym");
+    assert_eq!((ym.years, ym.months), (1, 2));
+    assert_eq!(ym.total_months(), 14);
+    assert_eq!(neg.get_interval_ym(0).expect("ym").total_months(), -14);
+    let ds = pos.get_interval_ds(2).expect("ds");
+    assert_eq!((ds.days, ds.hours, ds.minutes, ds.seconds, ds.micros), (2, 3, 4, 5, 678_901));
+    assert_eq!(
+        ds.total_micros(),
+        (2 * 86_400 + 3 * 3_600 + 4 * 60 + 5) * 1_000_000 + 678_901
+    );
+    assert!(neg.get_interval_ds(2).expect("ds").total_micros() < 0);
+
+    assert_eq!(pos.get_time(7).expect("time"), "12:34:56");
+    assert_eq!(pos.get_time(8).expect("time"), "01:02:03.456789");
+    assert!(pos.get_bool(9).expect("bit") && pos.get_bool(10).expect("int"));
+    assert!(!neg.get_bool(9).expect("bit") && !neg.get_bool(10).expect("int"));
+    assert!(pos.get_bool(7).is_err(), "TIME is not a bool");
+
+    // DmValue path (typed row access) carries the interval structs.
+    let v = pos.get(0, &rs.columns).expect("dm value");
+    assert!(matches!(v, dameng_types::DmValue::IntervalYm(ref i) if i.total_months() == 14));
+    let v = pos.get(2, &rs.columns).expect("dm value");
+    assert!(matches!(v, dameng_types::DmValue::IntervalDs(_)));
+
+    let _ = c.execute("DROP TABLE DM_RT_TYPES");
+}

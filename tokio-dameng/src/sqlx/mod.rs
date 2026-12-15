@@ -129,6 +129,26 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
             direction: dameng_protocol::message::ParameterDirection::Input,
             value: Some(d.to_string().into_bytes()),
         },
+        // Intervals bind as their text form, which is valid DM literal
+        // syntax (`INTERVAL '1-02' YEAR(2) TO MONTH`), like the temporal
+        // values above; the server re-types the value to the declared
+        // parameter type.
+        dameng_types::DmValue::IntervalYm(i) => dameng_protocol::message::BindParam {
+            type_name: "INTERVAL YEAR TO MONTH".to_string(),
+            type_code: 20,
+            precision: 12,
+            scale: 0,
+            direction: dameng_protocol::message::ParameterDirection::Input,
+            value: Some(i.to_string().into_bytes()),
+        },
+        dameng_types::DmValue::IntervalDs(i) => dameng_protocol::message::BindParam {
+            type_name: "INTERVAL DAY TO SECOND".to_string(),
+            type_code: 21,
+            precision: 24,
+            scale: 0,
+            direction: dameng_protocol::message::ParameterDirection::Input,
+            value: Some(i.to_string().into_bytes()),
+        },
         dameng_types::DmValue::LobLocator(loc) => dameng_protocol::message::BindParam {
             type_name: if loc.is_clob {
                 "CLOB".to_string()

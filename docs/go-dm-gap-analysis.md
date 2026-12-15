@@ -2,7 +2,7 @@
 
 对照官方 Go 驱动 go-dm 8.1.5.88（`/Users/sunxia/git-project/go-dm/dm`）盘点本仓库驱动的可改进项。
 证据来源：go-dm 源码盘点（混淆代码，文件为单字母命名）、本仓库代码审查、以及 DM 8.1.2.128 容器上的实测。
-状态随修复进度更新；每项修复后在“状态”列标注。
+状态随修复进度更新；每项修复后在“状态”列标注，细节见文末“已修复项的细节”。
 
 ## P0 正确性
 
@@ -16,10 +16,10 @@
 | # | 差距 | 本驱动原状 | go-dm | 状态 |
 |---|---|---|---|---|
 | 3 | 连接池不接受 `ConnectOptions` | `Pool::new(host, port, user, pass, cfg)` 内部走 `Client::new().connect()`，TLS/压缩/时区/schema/charset/login_encrypt 全部丢失 | connector 持有全部 DSN 选项 | **已修复** |
-| 4 | 每次借用都跑 `SELECT 1 FROM DUAL` 健康探测 | `pool.rs` `Pool::get`，每次借用 2 个往返 | database/sql 不在借用时探测，靠 `maxLifetime` | 待讨论 |
-| 5 | 错误码非结构化 | 查询错误塞进 `QueryFailed(String)`，边界逻辑用 `msg.contains("-2002")` 字符串匹配；`ServerError(i32, String)` 变体闲置 | 错误码常量 + i18n | 待讨论 |
-| 6 | BDTA 行集格式不支持 | `from_wire` 直接返回 Err | 默认支持 | 待讨论 |
-| 7 | 类型覆盖窄 | 无 INTERVAL、TIME_TZ/DATETIME_TZ、ARRAY/CLASS/CURSOR、多结果集 | 全覆盖（`zzn.go:346-433`、`u.go:807-981`） | 待讨论 |
+| 4 | 每次借用都跑 `SELECT 1 FROM DUAL` 健康探测 | `Pool::get`，每次借用 2 个往返 | database/sql：不在借用时探测；通信错误返回 `ErrBadConn` 由池丢弃连接并在新连接上重试 | **已修复** |
+| 5 | 错误码非结构化 | 查询错误塞进 `QueryFailed(String)`，边界逻辑用 `msg.contains("-2002")` 字符串匹配；`ServerError(i32, String)` 变体闲置 | `DmError{ErrCode, ErrText}`，`Error %d: %s` | **已修复** |
+| 6 | BDTA 行集格式不支持 | `from_wire` 直接返回 Err | 需客户端登录时请求 `isBdtaRS`（默认 false）服务器才发 | **非当前缺口**：本驱动从不请求，该分支不可达；仅在开启 BDTA 做性能优化时才需要 |
+| 7 | 类型覆盖窄 | 无 INTERVAL、ARRAY/CLASS/CURSOR、多结果集（TIME_TZ/DATETIME_TZ 原本已支持） | 全覆盖（`zzn.go:346-433`、`u.go:807-981`） | **第一批已修复**（INTERVAL、`get_bool`、`get_time`）；第二批 ARRAY/RECORD、第三批 CURSOR/多结果集待做 |
 | 8 | LOB 能力 | 仅 `read_lob` 一次读全；无分块流式、无 lobMode、无写/截断 | `lobMode 1/2`、`DmBlob` Read/Write/Truncate | 待讨论 |
 | 9 | 结果集全量物化 | `query()` 内部 fetch 到底；`fetch_more` 公开但无流式 Rows API | `Rows.Next` 按需分批取 | 待讨论 |
 
@@ -39,7 +39,8 @@
 | 14 | `log` 仅 3 处调用点，无 SQL 日志/慢 SQL 统计；无 i18n | 待讨论 |
 | 15 | 列 `baseName` 已请求但在 `Column` 中丢弃；`fetch_more` 的 prefetch 字节参数被忽略 | 待讨论 |
 | 16 | **dameng-types 4 个测试陈旧**：断言用旧类型码（INT=4），实现已按 `zzn.go` 线上表（INT=7）修正 | 待讨论 |
-| 17 | **sync crate 预存在失败**（HEAD 上即失败，与本轮改动无关）：`blob_roundtrip_returns_inserted_bytes`（BLOB 回读全 0）、`stmt_cache_reuses_prepared_statements`（相同 SQL 缓存条目数 ≠ 1） | 待讨论 |
+| 17 | **sync crate 预存在失败**：`blob_roundtrip_returns_inserted_bytes`（BLOB 回读全 0）、`stmt_cache_reuses_prepared_statements`（相同 SQL 缓存条目数 ≠ 1） | **已修复**（根因见下） |
+| 18 | **类型化取值遇 NULL 报错**：`QueryRowRef::get::<Option<&str>>` 对 NULL 列返回 `DecodeError("column is NULL")`（`async_query` 示例因此失败，HEAD 上即如此） | 待讨论 |
 
 ## 已修复项的细节
 
@@ -61,16 +62,40 @@
 
 回归测试：`tokio-dameng/tests/async_residual.rs::cancelled_query_discards_connection`（裸 Client `select!` 取消后快速失败；池内 abort 任务后下一个借用者拿到健全连接，循环 3 次）。
 
+### #17 sync crate 两个预存在失败
+
+- **BLOB/CLOB 行内值读成全 0**：服务器对 `NewLobFlag=1` 会话（本驱动登录固定发 1）使用 43 字节扩展 LOB 头，`lob_in_row` 却按 13 字节旧头取数据。两种头部 `len` 都在偏移 9，用 cell 长度（`13+len` vs `43+len`）即可精确区分。两个 crate 共用该代码，均受影响。
+- **无参 `execute()` 把每条语句都 prepare**：sync 的 `execute()` 走 `do_prepare_execute(&[], …)`，连 DDL 都进预编译缓存（多 3 个往返，挤占 LRU）。改为与 tokio/go-dm 一致的 OPE 直发。
+
+### #5 结构化错误
+
+`dameng_protocol::error::ServerError { code, message }`（对应 go-dm `DmError{ErrCode, ErrText}`），`ServerError::from_frame` 按会话编码解码错误文本（长度 u32 @12、文本 @16）。两个 crate 的 `Error::ServerError(ServerError)` 取代原元组变体；`QueryFailed(String)` 删除，所有携带服务器错误码的站点（prepare/exec/fetch/LOB/allocate/free/commit/rollback/set_isolation/login）统一返回 `ServerError`；“no rows returned” 改为 `Error::RowNotFound`。`code` 模块对齐 go-dm 客户端错误码（`za.go:20-87`），`server_code` 列出驱动依赖的服务器码。API：`err.code()`、`err.is_code(-2002)`；分页边界判断改为码比较。顺带删除 7 个从未被构造的变体。
+
+实际输出：`server error -2106: 第1 行附近出现错误:\n无效的表或视图名[DM_RT_NO_SUCH_TABLE]`，`err.code() == Some(-2106)`。
+
+### #4 池存活探测（database/sql 语义）
+
+- 借用时不再对每条空闲连接跑 `SELECT 1`；仅当连接空闲时长 ≥ `PoolConfig::validate_after`（默认 30s，`None` = 不探测）才探测；超过 `max_lifetime` 的连接不再借出（该字段原先从未生效）。
+- 死连接必被丢弃：Client 在写失败/读错误/EOF 时置 `Closed`，`PooledConnection::drop` 不归还已关闭或操作中被中断的连接。
+- `ErrBadConn` 语义：借出后的**第一次**操作遇网络失败，说明连接借出时已死——替换连接并重试一次；之后的失败原样返回（语句可能已到达服务器）。
+- 删除 `PoolConfig::min_idle` / `idle_check_interval`（接受但从未实现）。
+- 实测：池化 checkout + `SELECT 1` 往返 1.36~1.53ms → 0.64~0.74ms。
+
+### #7 第一批：INTERVAL / TIME / BOOL
+
+- 新增 `dameng_types::interval`：`IntervalYm`（线上 12B：years/months i32、scale 字节、kind 字节）、`IntervalDs`（24B：days/hours/minutes/seconds/micros i32、scale、kind）。负区间各字段分别取补码。`Display` 移植 go-dm `DmIntervalYM/DmIntervalDT.String()`，输出即合法 DM 字面量，如 `INTERVAL '02 03:04:05.678901' DAY(2) TO SECOND(6)`。
+- `Row::get_str` 支持 INTERVAL（原先 `DecodeError`）；新增 `get_interval_ym` / `get_interval_ds` / `get_bool` / `get_time`；TIME 列的 `get_str` 不再带 `1900-01-01` 占位日期。
+- `DmValue::IntervalYm / IntervalDs` + `decode_value` 分支；sqlx 辅助路径可按文本绑定区间参数。
+
 ### #3 连接池接受 ConnectOptions
 
 `Pool::new(opts: ConnectOptions, config)`，所有连接经 `Client::connect_with(&opts)` 创建；重置路径恢复 `opts.auto_commit`。全部调用方已迁移（示例 2 处、测试 1 处、池单测）。
 
 回归测试：`tokio-dameng/tests/async_residual.rs::pool_honours_connect_options`（`auto_commit(false)` 的池连接 INSERT 不提交，另一会话看不到）。
 
-## 验证记录（2026-12-15）
+## 验证记录（2026-12-15，全部四项完成后）
 
-- `cargo test --workspace`：dameng 31 ✓ / tokio 13 ✓ / dameng-protocol 121+9 ✓；dameng-types 4 个失败为 #16。
-- `DM_TEST=1 cargo test -p tokio-dameng --test async_residual`：10/10 ✓。
-- `DM_TEST=1 cargo test -p dameng --test server_roundtrip`：11/13，2 个失败为 #17（HEAD 上即失败）。
-- `stress_test` 示例（池并发 4 组）全部通过。
-- 基准：A 1475~2517ms / B 7425~9683ms / C 14~26ms，rows=20000 ×3（与优化前同量级，守卫无回退）。
+- `cargo test --workspace`：dameng 31 ✓ / tokio 16 ✓ / dameng-protocol 125+9 ✓；dameng-types 4 个失败为 #16。
+- `DM_TEST=1 cargo test -p tokio-dameng --test async_residual`：14/14 ✓（×3 轮）。
+- `DM_TEST=1 cargo test -p dameng --test server_roundtrip`：16/16 ✓。
+- `stress_test` 示例（池并发 4 组）通过；`data_types`、`crud` 示例通过；`async_query` 示例失败为 #18。

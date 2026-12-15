@@ -7,6 +7,8 @@ use std::str::FromStr;
 
 pub mod encoding;
 pub use encoding::{ServerEncoding, encode_to_server, decode_from_server};
+pub mod interval;
+pub use interval::{IntervalDs, IntervalDsKind, IntervalYm, IntervalYmKind};
 
 /// Dameng SQL value type enum.
 ///
@@ -179,6 +181,10 @@ pub enum DmValue {
     /// data exceeds 2048 bytes. The actual content must be fetched via LOBREAD
     /// protocol messages. This variant stores the raw 16-byte locator.
     LobLocator(LobLocator),
+    /// INTERVAL YEAR TO MONTH (wire type 20).
+    IntervalYm(IntervalYm),
+    /// INTERVAL DAY TO SECOND (wire type 21).
+    IntervalDs(IntervalDs),
 }
 
 /// A LOB (Large Object) locator returned by the DM server.
@@ -1145,17 +1151,20 @@ pub fn decode_value(ty: DmValueType, data: &[u8], lob_meta: Option<(i32, i16)>) 
             decode_dm_binary_decimal(data).map(DmValue::Decimal)
         }
         DmValueType::TINYINT => Some(DmValue::TinyInt(data[0] as i8)),
+        // Intervals are fixed-layout cells, not packed datetimes:
+        // YEAR TO MONTH = 12 bytes, DAY TO SECOND = 24 bytes.
+        DmValueType::INTERVAL | DmValueType::INTERVAL_YM => {
+            IntervalYm::from_bytes(data).map(DmValue::IntervalYm)
+        }
+        DmValueType::INTERVAL_DT => IntervalDs::from_bytes(data).map(DmValue::IntervalDs),
         DmValueType::DATE
         | DmValueType::TIME
         | DmValueType::TIMESTAMP
-        | DmValueType::INTERVAL
         | DmValueType::DATETIME
         | DmValueType::DATETIME2
         | DmValueType::TIME_TZ
         | DmValueType::DATETIME_TZ
-        | DmValueType::DATETIME2_TZ
-        | DmValueType::INTERVAL_YM
-        | DmValueType::INTERVAL_DT => {
+        | DmValueType::DATETIME2_TZ => {
             // Packed temporal cells (h.go dmdtDecodeFast): DATE=3B, TIME=5B,
             // DATETIME=8B, DATETIME2=9B, TZ variants +2B. Decode binary FIRST —
             // packed bytes must never fall through to a UTF-8 text guess.

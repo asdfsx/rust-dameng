@@ -37,6 +37,7 @@
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
+use dameng_types::interval::{IntervalDs, IntervalYm};
 use dameng_types::encoding::{decode_from_server, ServerEncoding};
 use dameng_types::{DmValue, DmValueType};
 
@@ -436,8 +437,20 @@ fn lob_in_row(cell: &[u8]) -> Option<&[u8]> {
                 Ok(format!("{}", f))
             }
             code::DECIMAL => self.decimal_string(idx),
-            code::DATE | code::TIME | code::DATETIME | code::DATETIME2 | code::TIME_TZ
-            | code::DATETIME_TZ | code::DATETIME2_TZ => self.datetime_string(idx),
+            code::DATE | code::DATETIME | code::DATETIME2 | code::DATETIME_TZ
+            | code::DATETIME2_TZ => self.datetime_string(idx),
+            // TIME cells carry a placeholder date (1900-01-01) in the packed
+            // form; a TIME column is rendered as time only.
+            code::TIME | code::TIME_TZ => self.get_time(idx),
+            code::INTERVAL_YM | code::INTERVAL_DT => {
+                let v = self.cell(idx)?;
+                if tc == code::INTERVAL_YM {
+                    IntervalYm::from_bytes(v).map(|i| i.to_string())
+                } else {
+                    IntervalDs::from_bytes(v).map(|i| i.to_string())
+                }
+                .ok_or_else(|| self.type_err(idx, "interval"))
+            }
             -1 => {
                 // No column metadata: assume text (legacy behavior)
                 let v = self.cell(idx)?;
@@ -537,6 +550,39 @@ fn lob_in_row(cell: &[u8]) -> Option<&[u8]> {
 
     pub fn get_date(&self, idx: usize) -> Result<String> {
         self.datetime_string(idx)
+    }
+
+    /// Get a TIME column as `HH:MM:SS[.ffffff]` (no date part).
+    pub fn get_time(&self, idx: usize) -> Result<String> {
+        let v = self.cell(idx)?;
+        let scale = self.col(idx).map(|c| c.scale).unwrap_or(0);
+        time_of(v, scale).ok_or_else(|| self.type_err(idx, "time"))
+    }
+
+    /// Get a BOOLEAN/BIT column, or any integer column interpreted as
+    /// `!= 0` (go-dm decodes BIT as bool when the type name is `boolean`).
+    pub fn get_bool(&self, idx: usize) -> Result<bool> {
+        let tc = self.col(idx).map(|c| c.type_code).unwrap_or(-1);
+        match tc {
+            code::BOOLEAN | code::BIT => {
+                let v = self.cell(idx)?;
+                Ok(v.first().map_or(false, |b| *b != 0))
+            }
+            code::TINYINT | code::SMALLINT | code::INT | code::BIGINT => Ok(self.get_i64(idx)? != 0),
+            _ => Err(self.type_err(idx, "bool")),
+        }
+    }
+
+    /// Get an INTERVAL YEAR TO MONTH column.
+    pub fn get_interval_ym(&self, idx: usize) -> Result<IntervalYm> {
+        let v = self.cell(idx)?;
+        IntervalYm::from_bytes(v).ok_or_else(|| self.type_err(idx, "interval year to month"))
+    }
+
+    /// Get an INTERVAL DAY TO SECOND column.
+    pub fn get_interval_ds(&self, idx: usize) -> Result<IntervalDs> {
+        let v = self.cell(idx)?;
+        IntervalDs::from_bytes(v).ok_or_else(|| self.type_err(idx, "interval day to second"))
     }
 
     /// Number of columns in this row.
@@ -799,6 +845,24 @@ pub fn decode_datetime_to_string(v: &[u8], type_code: i32, scale: i16) -> Option
         }
     }
     Some(s)
+}
+
+/// Time part of a packed TIME cell (5 bytes, or 7 for TIME_TZ) as
+/// `HH:MM:SS[.fraction]`, with the fraction cut to the declared scale.
+fn time_of(v: &[u8], scale: i16) -> Option<String> {
+    let len = match v.len() {
+        5 | 7 => 5,
+        _ => return None,
+    };
+    let base = &v[..len];
+    let full = decode_datetime_to_string(base, code::TIME, scale)?;
+    let time = full.get(11..)?; // "YYYY-MM-DD " is 11 bytes
+    let time = time.to_string();
+    if v.len() == 7 {
+        let tz = i16::from_le_bytes([v[5], v[6]]);
+        return Some(append_tz(&time, tz));
+    }
+    Some(time)
 }
 
 fn append_tz(s: &str, tz_minutes: i16) -> String {
