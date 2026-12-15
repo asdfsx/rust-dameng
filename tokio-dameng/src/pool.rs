@@ -193,6 +193,41 @@ impl PooledConnection {
         pooled_op!(self, self.conn().read_composite(locator, desc).await)
     }
 
+    /// Length of a LOB in bytes (BLOB) or characters (CLOB) (see [`Client::lob_length`]).
+    pub async fn lob_length(&mut self, locator: &dameng_types::LobLocator) -> Result<i64> {
+        pooled_op!(self, self.conn().lob_length(locator).await)
+    }
+
+    /// Read one chunk of a LOB (see [`Client::read_lob_chunk`]).
+    pub async fn read_lob_chunk(
+        &mut self,
+        locator: &dameng_types::LobLocator,
+        offset: u64,
+        len: usize,
+    ) -> Result<dameng_types::LobChunk> {
+        pooled_op!(self, self.conn().read_lob_chunk(locator, offset, len).await)
+    }
+
+    /// Overwrite part of a LOB (see [`Client::write_lob`]).
+    pub async fn write_lob(
+        &mut self,
+        locator: &mut dameng_types::LobLocator,
+        offset: u64,
+        data: impl AsRef<[u8]>,
+    ) -> Result<u64> {
+        pooled_op!(self, self.conn().write_lob(locator, offset, data.as_ref()).await)
+    }
+
+    /// Cut a LOB down to a length (see [`Client::truncate_lob`]).
+    pub async fn truncate_lob(&mut self, locator: &mut dameng_types::LobLocator, len: u64) -> Result<()> {
+        pooled_op!(self, self.conn().truncate_lob(locator, len).await)
+    }
+
+    /// Output parameter values of the last `call` (see [`Client::output_values`]).
+    pub fn output_values(&mut self) -> Result<Vec<Option<dameng_types::DmValue>>> {
+        self.conn().output_values()
+    }
+
     /// Read output parameters from a stored procedure call.
     pub fn read_output_params(
         &self,

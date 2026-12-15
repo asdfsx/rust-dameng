@@ -49,9 +49,12 @@ tshark + Wireshark Lua 插件（见附件）实装解析核对。
 | 13 | 0x0d | BIND | C→S | 旧版参数绑定 |
 | 20 | 0x14 | CLOSE | C→S | 断开 |
 | 27 | 0x1b | STATEMENT_SET_CURSOR | C→S | 游标定位 |
-| 29 | 0x1d | LOB_GETLEN / LOB_FREE | C→S | LOB 操作 |
-| 31 | 0x1f | LOB_TRUNCATE | C→S | LOB 操作 |
-| 32 | 0x20 | LOB_READ | C→S | LOB 操作 |
+| 29 | 0x1d | LOB_GETLEN | C→S | 取 LOB 长度（头为 17/33 字节，含扩展段） |
+| 30 | 0x1e | LOB_SETDATA | C→S | 就地写 LOB 分块（首块 0x01 / 尾块 0x02） |
+| 31 | 0x1f | LOB_TRUNCATE | C→S | 截断 LOB 到指定长度 |
+| 32 | 0x20 | LOB_READ | C→S | 分块读 LOB（BLOB 32000 字节 / CLOB 16000 字符） |
+| 14 | 0x0e | PUT_DATA | C→S | 行外参数数据流（参数下标在帧头 @20；body = 长度 + -1 + 数据，每块 ≤16000 字节） |
+| 90 | 0x5a | BIND_EXEC2（参数声明） | C→S | 流式参数前声明参数描述符（无值，帧头 @20 = 参数个数） |
 | 44 | 0x2c | FETCH_RESULT_SET | S→C | 结果集数据 |
 | 52 | 0x34 | SET_ISOLATION | C→S | 事务隔离级别 |
 | 90 | 0x5a | BIND_EXEC2 | C→S | 预处理后带参执行 |

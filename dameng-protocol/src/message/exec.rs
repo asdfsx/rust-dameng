@@ -365,6 +365,16 @@ pub struct PrepareParam {
     pub nullable: bool,
     /// IO direction (0 = IN, 1 = OUT, 2 = INOUT).
     pub io_type: i32,
+    /// Whether the server insists on [`Self::type_code`] (item flag without
+    /// bit 0x08, go-dm TYPE_FLAG_EXACT). When it merely recommends a type, the
+    /// client's own type is bound instead — a collection as ARRAY, an object
+    /// as CLASS (go-dm u.go bindInParam / resetType).
+    pub exact: bool,
+    /// Type descriptor of a composite parameter (go-dm zq.go:2519-2526:
+    /// after the whole parameter descriptor array, one TypeDescriptor per
+    /// parameter for which [`is_complex_type`](dameng_types::complex::is_complex_type)
+    /// holds). `None` for scalars.
+    pub type_desc: Option<dameng_types::TypeDescriptor>,
 }
 
 /// Parsed EXEC(5) prepare response (go-dm zq.go dm_build_480/857).
@@ -387,6 +397,10 @@ pub struct PrepareParam {
 ///   name, type_name, table, schema
 ///   [lob only] lob_tab_id i32 LE, lob_col_id u16 LE
 /// ```
+///
+/// After the parameter descriptors, every composite parameter (same rule as
+/// composite columns) is followed by its TypeDescriptor, then come the
+/// result column descriptors and their type descriptors.
 ///
 /// Parsing is count-driven and tolerant: it stops at the first incomplete
 /// descriptor.
@@ -413,6 +427,14 @@ impl PrepareMeta {
             match parse_prepare_param(payload, &mut off, encoding) {
                 Some(p) => params.push(p),
                 None => return Self { params, columns: Vec::new() },
+            }
+        }
+        for p in &mut params {
+            if dameng_types::complex::is_complex_type(p.type_code, p.scale) {
+                match dameng_types::TypeDescriptor::unpack(payload, &mut off, encoding) {
+                    Some(desc) => p.type_desc = Some(desc),
+                    None => return Self { params, columns: Vec::new() },
+                }
             }
         }
         let mut columns = Vec::new();
@@ -474,6 +496,8 @@ fn parse_prepare_param(
         scale,
         nullable,
         io_type,
+        exact: item_flag & 0x08 == 0,
+        type_desc: None,
     })
 }
 

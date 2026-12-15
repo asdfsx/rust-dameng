@@ -9,7 +9,7 @@ use dameng_protocol::error::server_code;
 use dameng_protocol::frame::{Frame, FRAME_HEADER_SIZE};
 use dameng_protocol::ServerError;
 use dameng_protocol::message::*;
-use dameng_types::encoding::{decode_from_server, ServerEncoding};
+use dameng_types::encoding::{decode_from_server, encode_to_server, ServerEncoding};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_native_tls::{TlsConnector, TlsStream as TokioTlsStream};
@@ -17,11 +17,58 @@ use tokio_native_tls::{TlsConnector, TlsStream as TokioTlsStream};
 use crate::error::{Error, Result};
 use crate::row::ResultSet;
 
+/// An in-row LOB cell holding `payload` (NBLOB head: flag 1, blob id,
+/// length), the form both the plain and the composite cell decoders read.
+fn in_row_cell(payload: Vec<u8>) -> Vec<u8> {
+    let mut cell = Vec::with_capacity(13 + payload.len());
+    cell.extend_from_slice(&dameng_types::LOB_IN_ROW_FLAG.to_le_bytes());
+    cell.extend_from_slice(&0u64.to_le_bytes());
+    cell.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    cell.extend(payload);
+    cell
+}
+
+/// Chunk-by-chunk reader over a LOB, created with [`Client::lob_reader`].
+/// Holding it borrows the connection; drop it to use the connection again.
+pub struct LobReader<'a> {
+    client: &'a mut Client,
+    cursor: dameng_types::LobLocator,
+    position: u64,
+    done: bool,
+}
+
+impl LobReader<'_> {
+    /// Read the next chunk: 32000 bytes for a BLOB, 16000 characters (as
+    /// UTF-8) for a CLOB. `None` once the LOB is exhausted.
+    pub async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        if self.done {
+            return Ok(None);
+        }
+        let len = if self.cursor.is_clob { 16000 } else { 32000 };
+        let step = self.client.lob_read_into(&mut self.cursor, self.position, len).await?;
+        self.position += step.advance.max(0) as u64;
+        if step.data.is_empty() || step.read_over {
+            self.done = true;
+        }
+        Ok(if step.data.is_empty() { None } else { Some(step.data) })
+    }
+}
+
+/// One LOBREAD step: the chunk and how far the LOB position moved.
+struct LobStep {
+    data: Vec<u8>,
+    read_over: bool,
+    advance: i32,
+}
+
 /// Convert a `ToDmValue` reference into a `BindParam` suitable for the DM protocol.
 fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::message::BindParam {
     let dm_value = value.to_dm_value();
     match dm_value {
         dameng_types::DmValue::Int(i) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "INT".to_string(),
             type_code: 7,
             precision: 0,
@@ -30,6 +77,9 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
             value: Some(i.to_le_bytes().to_vec()),
         },
         dameng_types::DmValue::BigInt(i) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "BIGINT".to_string(),
             type_code: 8,
             precision: 0,
@@ -38,6 +88,9 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
             value: Some(i.to_le_bytes().to_vec()),
         },
         dameng_types::DmValue::SmallInt(i) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "SMALLINT".to_string(),
             type_code: 6,
             precision: 0,
@@ -46,6 +99,9 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
             value: Some(i.to_le_bytes().to_vec()),
         },
         dameng_types::DmValue::TinyInt(i) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "TINYINT".to_string(),
             type_code: 5,
             precision: 0,
@@ -54,6 +110,9 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
             value: Some(i.to_le_bytes().to_vec()),
         },
         dameng_types::DmValue::Float(f) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "REAL".to_string(),
             type_code: 10,
             precision: 0,
@@ -62,6 +121,9 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
             value: Some(f.to_le_bytes().to_vec()),
         },
         dameng_types::DmValue::Double(d) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "DOUBLE".to_string(),
             type_code: 11,
             precision: 0,
@@ -70,6 +132,9 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
             value: Some(d.to_le_bytes().to_vec()),
         },
         dameng_types::DmValue::Text(s) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "VARCHAR".to_string(),
             type_code: 2,
             precision: s.len() as i32,
@@ -78,6 +143,9 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
             value: Some(s.into_bytes()),
         },
         dameng_types::DmValue::Bytea(b) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "VARBINARY".to_string(),
             type_code: 18,
             precision: 0,
@@ -86,6 +154,9 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
             value: Some(b),
         },
         dameng_types::DmValue::Boolean(b) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "BIT".to_string(),
             type_code: 3,
             precision: 0,
@@ -94,6 +165,9 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
             value: Some(vec![if b { 1 } else { 0 }]),
         },
         dameng_types::DmValue::Null => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "INT".to_string(),
             type_code: 7,
             precision: 0,
@@ -102,6 +176,9 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
             value: None,
         },
         dameng_types::DmValue::Decimal(d) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "DECIMAL".to_string(),
             type_code: 9,
             precision: 0,
@@ -110,18 +187,34 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
             value: Some(d.to_string().into_bytes()),
         },
         dameng_types::DmValue::LobLocator(loc) => dameng_protocol::message::BindParam {
-            type_name: if loc.is_clob {
-                "CLOB".to_string()
-            } else {
-                "BLOB".to_string()
-            },
-            type_code: if loc.is_clob { 19 } else { 12 },
+            descriptor: None,
+            deferred: Some(dameng_types::DmValue::LobLocator(loc)),
+            form: ValueForm::Plain,
+            type_name: String::new(),
+            type_code: 0,
             precision: 0,
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
-            value: Some(loc.raw.to_vec()),
+            value: None,
         },
+        // composites are serialized against the server's parameter descriptor
+        dameng_types::DmValue::Array { .. } | dameng_types::DmValue::Struct { .. } => {
+            dameng_protocol::message::BindParam {
+                descriptor: None,
+                deferred: Some(dm_value),
+                form: ValueForm::Plain,
+                type_name: String::new(),
+                type_code: 0,
+                precision: 0,
+                scale: 0,
+                direction: dameng_protocol::message::ParameterDirection::Input,
+                value: None,
+            }
+        }
         dameng_types::DmValue::Date(d) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "DATE".to_string(),
             type_code: 14,
             precision: 0,
@@ -130,6 +223,9 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
             value: Some(d.format("%Y-%m-%d").to_string().into_bytes()),
         },
         dameng_types::DmValue::Time(t) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "TIME".to_string(),
             type_code: 15,
             precision: 0,
@@ -138,6 +234,9 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
             value: Some(t.format("%H:%M:%S").to_string().into_bytes()),
         },
         dameng_types::DmValue::Timestamp(ts) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "TIMESTAMP".to_string(),
             type_code: 16,
             precision: 0,
@@ -146,6 +245,9 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
             value: Some(ts.format("%Y-%m-%d %H:%M:%S").to_string().into_bytes()),
         },
         dameng_types::DmValue::Decimal(dec) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "DECIMAL".to_string(),
             type_code: 9,
             precision: 0,
@@ -154,6 +256,9 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
             value: Some(dec.to_string().into_bytes()),
         },
         _ => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "INT".to_string(),
             type_code: 7,
             precision: 0,
@@ -275,6 +380,8 @@ pub struct Client {
     rx_buf: BytesMut,
     challenge: Vec<u8>,
     pub(crate) auto_commit: bool,
+    /// Where result-set LOB cells are (see [`dameng_types::LobMode`]).
+    pub lob_mode: dameng_types::LobMode,
     /// Server encoding (1=UTF-8, 2=GB18030).
     pub server_encoding: ServerEncoding,
     /// Whether the server supports the extended LOB format (NewLobFlag).
@@ -297,6 +404,9 @@ pub struct Client {
     pub server_crc_mode: u8,
     /// OUT-parameter raw values from the most recent CALL (header @32).
     pub(crate) last_out_params: Vec<Option<Vec<u8>>>,
+    /// Type code and composite descriptor of each OUT / INOUT parameter of
+    /// the last `call`, in the order `last_out_params` answers them.
+    last_out_types: Vec<(i32, Option<dameng_types::TypeDescriptor>)>,
     /// Reusable direct-execute statement handle (go-dm stmtPool): allocated
     /// once, then reused by every direct query — saves the allocate/free
     /// round trips per query (2 of 4 frames/query with per-query allocation).
@@ -348,12 +458,15 @@ impl Client {
             handle: 0,
             challenge: vec![],
             auto_commit: true,
+            lob_mode: dameng_types::LobMode::default(),
             server_encoding: ServerEncoding::Gb18030,
-            new_lob_flag: false,
+            // extended LOB format, as go-dm always logs in with (m.go NewLobFlag = true)
+            new_lob_flag: true,
             isolation_level: dameng_protocol::message::isolation::IsolationLevel::ReadCommitted,
             last_insert_id: 0,
             db_timezone: 0,
             last_out_params: Vec::new(),
+            last_out_types: Vec::new(),
             pooled_stmt: None,
             multi_stmt: None,
             more_results_pending: false,
@@ -524,6 +637,7 @@ impl Client {
     pub async fn connect_with(opts: &crate::config::ConnectOptions) -> Result<Self> {
         let mut client = Self::new(&opts.host, opts.port);
         client.auto_commit = opts.auto_commit;
+        client.lob_mode = opts.lob_mode;
         client.isolation_level = opts.isolation_level;
         client.compress_mode = opts.compress;
         client.ssl_path = opts.ssl_path.clone();
@@ -660,19 +774,24 @@ impl Client {
     /// what makes e.g. a `Vec<u8>` bind against a BLOB column carry the
     /// server's BLOB(12) descriptor instead of VARBINARY(18).
     fn merge_server_params(
+        &self,
         mut params: Vec<dameng_protocol::message::BindParam>,
         meta: &dameng_protocol::message::exec::PrepareMeta,
-    ) -> Vec<dameng_protocol::message::BindParam> {
+    ) -> Result<Vec<dameng_protocol::message::BindParam>> {
         for (i, p) in params.iter_mut().enumerate() {
-            if let Some(sp) = meta.params.get(i) {
-                if sp.type_code != 0 {
-                    p.type_code = sp.type_code;
-                    p.precision = sp.precision;
-                    p.scale = sp.scale;
-                }
+            let server = meta.params.get(i);
+            if let Some(sp) = server {
+                p.adopt_server_type(sp, self.server_encoding);
             }
+            p.resolve_deferred(
+                server.and_then(|sp| sp.type_desc.as_ref()),
+                self.new_lob_flag,
+                self.db_timezone,
+                self.server_encoding,
+            )
+            .map_err(Error::Protocol)?;
         }
-        params
+        Ok(params)
     }
 
     /// Acquire a prepared statement id for `sql`.
@@ -700,9 +819,16 @@ impl Client {
         // of the response (dm-pure session_query model).
         let stmt_id = self.allocate_statement_inner().await?;
 
-        // Prepare: EXEC(5) bound to the allocated id.
+        // Prepare: EXEC(5) bound to the allocated id, with the official
+        // prepare options in the header area (go-dm dm_build_849, byte-compared
+        // against its wire frames): auto commit 0 — the execution and its
+        // commit happen at the BIND — constant 1 and unlimited max rows.
         let exec = ExecMessage::new(sql, 0);
-        self.write_all(&build_message(EXEC, stmt_id, &exec.encode_payload())).await?;
+        let body = exec.encode_payload();
+        let mut frame = Frame::new(EXEC, stmt_id, body.len() as i32);
+        frame.header_area[3] = 1;
+        frame.header_area[7..15].copy_from_slice(&i64::MAX.to_le_bytes());
+        self.write_all(&frame.encode_with_payload(&body)).await?;
         let (exec_frame, exec_payload) = self.read_message().await?;
         if exec_frame.response_code < 0 {
             return Err(Error::ServerError(self.server_error(&exec_frame, &exec_payload)));
@@ -865,7 +991,8 @@ impl Client {
 
         let (stmt_id, meta) = self.acquire_prepared(sql).await?;
 
-        let params = Self::merge_server_params(params.to_vec(), &meta);
+        let mut params = self.merge_server_params(params.to_vec(), &meta)?;
+        self.read_deferred_locators(&mut params).await?;
         self.stream_lob_params(stmt_id, &params).await?;
 
         let bind_params = self.clear_off_row_placeholders(&params);
@@ -909,10 +1036,13 @@ impl Client {
         let (stmt_id, meta) = self.acquire_prepared(sql).await?;
 
         // One BIND_EXEC2 with batchCount = rows.len(); descriptors from row 0.
-        let rows: Vec<Vec<dameng_protocol::message::BindParam>> = rows
+        let mut rows: Vec<Vec<dameng_protocol::message::BindParam>> = rows
             .into_iter()
-            .map(|row| Self::merge_server_params(row, &meta))
-            .collect();
+            .map(|row| self.merge_server_params(row, &meta))
+            .collect::<Result<_>>()?;
+        for row in &mut rows {
+            self.read_deferred_locators(row).await?;
+        }
         let mut msg = BindExec2Message::new(self.auto_commit, false, Vec::new());
         msg.batch_rows = rows;
         self.write_all(&msg.encode_frame(stmt_id)).await?;
@@ -950,7 +1080,8 @@ impl Client {
 
         let (stmt_id, meta) = self.acquire_prepared(sql).await?;
 
-        let params = Self::merge_server_params(params.to_vec(), &meta);
+        let mut params = self.merge_server_params(params.to_vec(), &meta)?;
+        self.read_deferred_locators(&mut params).await?;
         self.stream_lob_params(stmt_id, &params).await?;
 
         let bind_params = self.clear_off_row_placeholders(&params);
@@ -981,68 +1112,72 @@ impl Client {
     }
 
     /// Stream LOB data for off-row params (BLOB/CLOB > 2048 bytes).
-    async fn stream_lob_params(
-        &mut self,
-        stmt_id: u32,
-        params: &[dameng_protocol::message::BindParam],
-    ) -> Result<()> {
-        let off_row_params: Vec<usize> = params
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| {
-                let is_lob = p.type_code == 13 || p.type_code == 14;
-                is_lob && p.value.as_ref().map_or(false, |v| v.len() > 2048)
-            })
-            .map(|(i, _)| i)
-            .collect();
-
-        for &param_idx in &off_row_params {
-            let param = &params[param_idx];
-            if let Some(ref data) = param.value {
-                for chunk in &split_lob_data(data) {
-                    let lob_msg = LobDataMessage::new(param_idx as i16, chunk.clone());
-                    let lob_payload = lob_msg.encode_payload(self.new_lob_flag);
-                    self.write_all(&build_message(DM_LOB_DATA_MSG_TYPE, stmt_id, &lob_payload))
-                        .await?;
-                    let (lob_frame, lob_payload) = self.read_message().await?;
-                    if lob_frame.response_code < 0 {
-                        return Err(Error::ServerError(self.server_error(&lob_frame, &lob_payload)));
-                    }
+    /// Stream BLOB / CLOB parameters over 2048 bytes with PUT_DATA (msg 14)
+    /// in 16000-byte chunks; the bind then carries a zero-length placeholder
+    /// for them (go-dm dm_build_244).
+    async fn stream_lob_params(&mut self, stmt_id: u32, params: &[BindParam]) -> Result<()> {
+        if params.iter().any(|p| {
+            p.direction != dameng_protocol::message::ParameterDirection::Output
+                && p.value.as_ref().is_some_and(|v| is_off_row(p.type_code, v.len()))
+        }) {
+            // the server needs the parameter list before it accepts PUT_DATA
+            let frame = encode_param_declarations(stmt_id, params);
+            self.write_all(&frame).await?;
+            let (ack, payload) = self.read_message().await?;
+            if ack.response_code < 0 {
+                return Err(Error::ServerError(self.server_error(&ack, &payload)));
+            }
+        }
+        for (i, p) in params.iter().enumerate() {
+            if p.direction == dameng_protocol::message::ParameterDirection::Output {
+                continue;
+            }
+            let Some(data) = &p.value else { continue };
+            if !is_off_row(p.type_code, data.len()) {
+                continue;
+            }
+            for chunk in data.chunks(DM_LOB_CHUNK_SIZE) {
+                let frame = encode_lob_data_frame(stmt_id, i as i16, chunk, self.new_lob_flag);
+                self.write_all(&frame).await?;
+                let (ack, payload) = self.read_message().await?;
+                if ack.response_code < 0 {
+                    return Err(Error::ServerError(self.server_error(&ack, &payload)));
                 }
             }
         }
-
         Ok(())
     }
 
-    /// Clone params, clearing value for off-row LOB placeholders.
-    fn clear_off_row_placeholders(
-        &self,
-        params: &[dameng_protocol::message::BindParam],
-    ) -> Vec<dameng_protocol::message::BindParam> {
-        let off_row_params: Vec<usize> = params
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| {
-                let is_lob = p.type_code == 13 || p.type_code == 14;
-                is_lob && p.value.as_ref().map_or(false, |v| v.len() > 2048)
-            })
-            .map(|(i, _)| i)
-            .collect();
-
+    /// The bind-side view of the parameters: a zero-length value where the
+    /// data went ahead with PUT_DATA.
+    fn clear_off_row_placeholders(&self, params: &[BindParam]) -> Vec<BindParam> {
         params
             .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                if off_row_params.contains(&i) {
-                    let mut modified = p.clone();
-                    modified.value = Some(vec![]);
-                    modified
-                } else {
-                    p.clone()
+            .map(|p| {
+                let mut bound = p.clone();
+                if bound.direction != dameng_protocol::message::ParameterDirection::Output
+                    && bound.value.as_ref().is_some_and(|v| is_off_row(bound.type_code, v.len()))
+                {
+                    bound.value = Some(Vec::new());
                 }
+                bound
             })
             .collect()
+    }
+
+    /// An out-of-row LOB bound by locator: read it (go-dm offRowBlobBinder /
+    /// offRowClobBinder) so it is sent like local data.
+    async fn read_deferred_locators(&mut self, params: &mut [BindParam]) -> Result<()> {
+        for p in params.iter_mut() {
+            let Some(dameng_types::DmValue::LobLocator(loc)) = &p.deferred else { continue };
+            let data = self.read_lob_inner(loc).await?;
+            if p.type_code == 0 {
+                p.type_code = if loc.is_clob { 19 } else { 12 };
+            }
+            p.value = Some(data);
+            p.deferred = None;
+        }
+        Ok(())
     }
 
     /// Internal: execute SQL with pre-built BindParams (shared by sqlx/query builder modules).
@@ -1345,7 +1480,8 @@ impl Client {
         let bind_params: Vec<dameng_protocol::message::BindParam> =
             params.iter().map(|p| to_bind_param(*p)).collect();
         let (stmt_id, meta) = self.acquire_prepared(sql).await?;
-        let mut params = Self::merge_server_params(bind_params, &meta);
+        let mut params = self.merge_server_params(bind_params, &meta)?;
+        self.read_deferred_locators(&mut params).await?;
 
         // Cursor parameters, per the direction the server reports for them
         // (go-dm u.go:757-760, u.go:968-978, u.go:1286-1293):
@@ -1357,6 +1493,14 @@ impl Client {
         let mut cursor_stmts = Vec::new();
         for (i, p) in params.iter_mut().enumerate() {
             if p.type_code != dameng_protocol::message::response::code::CURSOR {
+                // scalar and composite parameters take the server's direction
+                // (go-dm u.go:665-670): OUT carries no value, INOUT keeps its
+                // value and answers as OUT
+                match meta.params.get(i).map(|sp| sp.io_type) {
+                    Some(1) => p.direction = dameng_protocol::message::ParameterDirection::Output,
+                    Some(2) => p.direction = dameng_protocol::message::ParameterDirection::InputOutput,
+                    _ => {}
+                }
                 continue;
             }
             match meta.params.get(i).map(|sp| sp.io_type) {
@@ -1397,6 +1541,13 @@ impl Client {
             self.server_encoding,
         )?;
         self.last_out_params = resp.out_params.clone();
+
+        self.last_out_types = params
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.direction != dameng_protocol::message::ParameterDirection::Input)
+            .map(|(i, p)| (p.type_code, meta.params.get(i).and_then(|sp| sp.type_desc.clone())))
+            .collect();
 
         let mut out = Vec::new();
         if resp.col_count > 0 {
@@ -1455,6 +1606,37 @@ impl Client {
             }
             if rs.rows.len() == before {
                 break;
+            }
+        }
+        if self.lob_mode == dameng_types::LobMode::FetchAll {
+            self.materialize_lobs(rs).await?;
+        }
+        Ok(())
+    }
+
+    /// `LobMode::FetchAll`: read every out-of-row LOB of `rs` now, while the
+    /// statement's transaction is still the current one, and rewrite the
+    /// cells as in-row values so they decode to the content itself.
+    async fn materialize_lobs(&mut self, rs: &mut ResultSet) -> Result<()> {
+        for row in &mut rs.rows {
+            for (i, cell) in row.values.iter_mut().enumerate() {
+                let Some(col) = rs.columns.get(i) else { continue };
+                let Some(raw) = cell.as_deref() else { continue };
+                if raw.first() != Some(&dameng_types::LOB_OFF_ROW_FLAG) {
+                    continue;
+                }
+                let loc = dameng_types::LobLocator::from_nblob_head(raw.to_vec(), col.type_code == 19)
+                    .with_tab_col_id(col.lob_tab_id, col.lob_col_id as i16);
+                let payload = match &col.type_desc {
+                    Some(desc) => {
+                        let blob = self.read_lob_inner(&loc).await?;
+                        let value = Self::decode_composite(&blob, desc, self.server_encoding)?;
+                        dameng_types::complex::encode_object_blob(&value, desc, self.db_timezone, self.server_encoding)
+                            .ok_or_else(|| Error::DecodeError("composite value does not re-serialize".to_string()))?
+                    }
+                    None => self.read_lob_inner(&loc).await?,
+                };
+                *cell = Some(in_row_cell(payload));
             }
         }
         Ok(())
@@ -1906,19 +2088,208 @@ impl Client {
             .collect()
     }
 
-    /// Read the full content of a LOB (CLOB/BLOB) identified by a locator.
+    /// Length of the LOB `locator` points at: bytes for a BLOB, characters
+    /// for a CLOB. One LOBGETLEN (msg 29) round trip.
+    pub async fn lob_length(&mut self, locator: &dameng_types::LobLocator) -> Result<i64> {
+        wire_op!(self, self.lob_length_inner(locator).await)
+    }
+
+    async fn lob_length_inner(&mut self, locator: &dameng_types::LobLocator) -> Result<i64> {
+        let msg = LobGetLenMessage::new(locator.clone());
+        let payload = msg.encode_payload(self.new_lob_flag);
+        self.write_all(&build_message(LOB_GETLEN, self.handle, &payload)).await?;
+        let (frame, resp) = self.read_message().await?;
+        if frame.response_code < 0 {
+            return Err(Error::ServerError(self.server_error(&frame, &resp)));
+        }
+        Ok(LobGetLenResponse::from_bytes(&resp)?.length)
+    }
+
+    /// One LOBREAD (msg 32): up to `len` bytes (BLOB) or characters (CLOB)
+    /// from the 0-based `offset`. A CLOB chunk is UTF-8 text.
+    pub async fn read_lob_chunk(
+        &mut self,
+        locator: &dameng_types::LobLocator,
+        offset: u64,
+        len: usize,
+    ) -> Result<dameng_types::LobChunk> {
+        wire_op!(self, async {
+            let mut cursor = locator.clone();
+            cursor.init_cursor();
+            let step = self.lob_read_into(&mut cursor, offset, len).await?;
+            Ok(dameng_types::LobChunk { data: step.data, read_over: step.read_over })
+        }
+        .await)
+    }
+
+    /// One LOBREAD on the cursor state of `locator`, which is advanced for
+    /// the next read. `advance` is the bytes (BLOB) or characters (CLOB) the
+    /// chunk covers.
+    async fn lob_read_into(
+        &mut self,
+        locator: &mut dameng_types::LobLocator,
+        offset: u64,
+        len: usize,
+    ) -> Result<LobStep> {
+        let position = i32::try_from(offset)
+            .map_err(|_| Error::DecodeError("LOB offset out of range".to_string()))?;
+        let msg = LobReadMessage::new(locator.clone(), position, len.min(i32::MAX as usize) as i32, self.new_lob_flag);
+        self.write_all(&build_message(LOB_READ, self.handle, &msg.encode_payload())).await?;
+        let (frame, payload) = self.read_message().await?;
+        if frame.response_code < 0 {
+            return Err(Error::ServerError(self.server_error(&frame, &payload)));
+        }
+        let resp = LobReadResponse::from_bytes(&payload)?;
+        let (data, advance) = if locator.is_clob {
+            // a CLOB chunk is text in the server encoding; the position is in
+            // characters, which the server reports with the chunk
+            let decoded = decode_from_server(self.server_encoding, &resp.data);
+            let chars = if resp.char_len > 0 { resp.char_len as i32 } else { decoded.chars().count() as i32 };
+            (decoded.into_bytes(), chars)
+        } else {
+            (resp.data.clone(), resp.data.len() as i32)
+        };
+        locator.update_cursor(resp.cur_file_id, resp.cur_page_no, resp.total_offset);
+        Ok(LobStep { data, read_over: resp.read_over, advance })
+    }
+
+    /// Read the full content of a LOB (CLOB/BLOB) identified by a locator:
+    /// its length (msg 29), then LOBREAD chunks of 32000 bytes / 16000
+    /// characters (msg 32). CLOB content comes back as UTF-8 bytes.
     ///
-    /// This method first gets the LOB length via LOBGETLEN (msg_type=31),
-    /// then reads the content in chunks via LOBREAD (msg_type=32).
-    ///
-    /// Returns `Ok(Vec<u8>)` containing the full LOB content.
-    ///
-    /// **Important**: The LOB locator is only valid within the current transaction.
-    /// If auto_commit is enabled, the locator may be invalidated after the query
-    /// that produced it is committed. In that case, disable auto_commit before
-    /// calling this method.
+    /// The LOB locator is only valid within the current transaction: with
+    /// `auto_commit` on, read it before the next statement on this
+    /// connection, or connect with [`LobMode::FetchAll`].
     pub async fn read_lob(&mut self, locator: &dameng_types::LobLocator) -> Result<Vec<u8>> {
         wire_op!(self, self.read_lob_inner(locator).await)
+    }
+
+    async fn read_lob_inner(&mut self, locator: &dameng_types::LobLocator) -> Result<Vec<u8>> {
+        let total_len = self.lob_length_inner(locator).await?;
+        if total_len <= 0 {
+            return Ok(vec![]);
+        }
+        let total_len = total_len as usize;
+        let max_chunk = if locator.is_clob { 16000 } else { 32000 };
+        let mut result = Vec::with_capacity(if locator.is_clob { total_len } else { total_len.min(1 << 24) });
+        let mut position: u64 = 0;
+        let mut cursor = locator.clone();
+        cursor.init_cursor();
+        while (position as usize) < total_len {
+            let step = self
+                .lob_read_into(&mut cursor, position, (total_len - position as usize).min(max_chunk))
+                .await?;
+            if step.data.is_empty() {
+                break;
+            }
+            result.extend_from_slice(&step.data);
+            position += step.advance.max(0) as u64;
+            if step.read_over {
+                break;
+            }
+        }
+        Ok(result)
+    }
+
+    /// Read a LOB chunk by chunk without holding it all in memory: each
+    /// [`LobReader::next_chunk`] is one round trip yielding 32000 bytes
+    /// (BLOB) or 16000 characters (CLOB, as UTF-8).
+    pub fn lob_reader(&mut self, locator: &dameng_types::LobLocator) -> LobReader<'_> {
+        let mut cursor = locator.clone();
+        cursor.init_cursor();
+        LobReader { client: self, cursor, position: 0, done: false }
+    }
+
+    /// Overwrite a LOB in place: `data` replaces what is stored from the
+    /// 0-based `offset` — bytes for a BLOB, UTF-8 text at a character offset
+    /// for a CLOB. The data goes in LOBSETDATA chunks of 16000 bytes (msg
+    /// 30). Returns the count written (bytes or characters) and updates
+    /// `locator` to the LOB's new location, so it stays usable.
+    ///
+    /// The write belongs to the connection's current transaction: commit
+    /// afterwards, and read the locator in that same transaction.
+    ///
+    /// Only out-of-row LOBs can be written this way. go-dm never sends a
+    /// write for an in-row LOB (it edits its local copy, which the server
+    /// never sees), and DM 8.1.2.128 acknowledges but does not apply an
+    /// in-place write for one — so an in-row locator is refused here.
+    pub async fn write_lob(
+        &mut self,
+        locator: &mut dameng_types::LobLocator,
+        offset: u64,
+        data: impl AsRef<[u8]>,
+    ) -> Result<u64> {
+        let data = data.as_ref();
+        wire_op!(self, async {
+            if locator.is_in_row() {
+                return Err(Error::DecodeError(
+                    "write_lob: in-row LOBs cannot be written in place; read the value and UPDATE the column".to_string(),
+                ));
+            }
+            let bytes = if locator.is_clob {
+                let text = std::str::from_utf8(data)
+                    .map_err(|_| Error::DecodeError("CLOB data must be UTF-8".to_string()))?;
+                encode_to_server(self.server_encoding, text)
+            } else {
+                data.to_vec()
+            };
+            let mut position = i32::try_from(offset)
+                .map_err(|_| Error::DecodeError("LOB offset out of range".to_string()))?;
+            let mut cursor = locator.clone();
+            cursor.init_cursor();
+            let mut written = 0u64;
+            let mut at = 0;
+            loop {
+                let end = (at + DM_LOB_CHUNK_SIZE).min(bytes.len());
+                let msg = LobSetDataMessage::new(
+                    cursor.clone(),
+                    position,
+                    &bytes[at..end],
+                    at == 0,
+                    end == bytes.len(),
+                    self.new_lob_flag,
+                );
+                self.write_all(&build_message(LOB_SETDATA, self.handle, &msg.encode_payload())).await?;
+                let (frame, payload) = self.read_message().await?;
+                if frame.response_code < 0 {
+                    return Err(Error::ServerError(self.server_error(&frame, &payload)));
+                }
+                let resp = LobSetDataResponse::from_bytes(&payload)?;
+                written += resp.written.max(0) as u64;
+                position += resp.written.max(0);
+                // a written LOB lives out-of-row from now on
+                cursor.relocate(resp.blob_id, resp.file_id, resp.page_no, resp.cur_file_id, resp.cur_page_no, resp.total_offset);
+                if end == bytes.len() {
+                    break;
+                }
+                at = end;
+            }
+            *locator = cursor;
+            Ok(written)
+        }
+        .await)
+    }
+
+    /// Cut the LOB to `len` bytes (BLOB) or characters (CLOB) — LOBTRUNCATE
+    /// (msg 31). The server may move the LOB; `locator` is updated.
+    pub async fn truncate_lob(
+        &mut self,
+        locator: &mut dameng_types::LobLocator,
+        len: u64,
+    ) -> Result<()> {
+        wire_op!(self, async {
+            let len = u32::try_from(len)
+                .map_err(|_| Error::DecodeError("LOB length out of range".to_string()))?;
+            let msg = LobTruncateMessage::new(locator.clone(), len, self.new_lob_flag);
+            self.write_all(&build_message(LOB_TRUNCATE, self.handle, &msg.encode_payload())).await?;
+            let (frame, payload) = self.read_message().await?;
+            if frame.response_code < 0 {
+                return Err(Error::ServerError(self.server_error(&frame, &payload)));
+            }
+            locator.set_blob_id(LobTruncateResponse::from_bytes(&payload)?.blob_id);
+            Ok(())
+        }
+        .await)
     }
 
     /// Fetch and decode an out-of-row composite value (ARRAY / CLASS /
@@ -1939,90 +2310,38 @@ impl Client {
         desc: &dameng_types::TypeDescriptor,
     ) -> Result<dameng_types::DmValue> {
         let blob = self.read_lob_inner(locator).await?;
-        dameng_types::complex::decode_object_blob(&blob, desc, self.server_encoding)
+        Self::decode_composite(&blob, desc, self.server_encoding)
+    }
+
+    fn decode_composite(
+        blob: &[u8],
+        desc: &dameng_types::TypeDescriptor,
+        encoding: ServerEncoding,
+    ) -> Result<dameng_types::DmValue> {
+        dameng_types::complex::decode_object_blob(blob, desc, encoding)
             .ok_or_else(|| Error::DecodeError("invalid composite value payload".to_string()))
     }
 
-    async fn read_lob_inner(&mut self, locator: &dameng_types::LobLocator) -> Result<Vec<u8>> {
-        if !matches!(self.state, State::Ready) {
-            return Err(Error::NotConnected);
-        }
-
-        // Step 1: Get LOB length via LOBGETLEN (msg 29 — zq.go:1895-1928).
-        let getlen_msg = LobGetLenMessage::new(locator.clone());
-        let getlen_payload = getlen_msg.encode_payload(self.new_lob_flag);
-        self.write_all(&build_message(LOB_GETLEN, self.handle, &getlen_payload)).await?;
-        let (getlen_frame, getlen_resp_payload) = self.read_message().await?;
-        if getlen_frame.response_code < 0 {
-            return Err(Error::ServerError(self.server_error(&getlen_frame, &getlen_resp_payload)));
-        }
-        let getlen_resp = LobGetLenResponse::from_bytes(&getlen_resp_payload)?;
-        let total_len = getlen_resp.length as usize;
-
-        if total_len == 0 {
-            return Ok(vec![]);
-        }
-
-        // Step 2: chunked LOBREAD (msg 32) — Go chunk sizes 32000/16000.
-        let max_chunk = if locator.is_clob { 16000 } else { 32000 };
-
-        let mut result = Vec::with_capacity(total_len);
-        let mut position: i32 = 0;
-        let mut cur_locator = locator.clone();
-        cur_locator.init_cursor();
-
-        while (position as usize) < total_len {
-            let remaining = total_len - position as usize;
-            let chunk_size = std::cmp::min(remaining, max_chunk) as i32;
-
-            let read_msg =
-                LobReadMessage::new(cur_locator.clone(), position, chunk_size, self.new_lob_flag);
-            let read_payload = read_msg.encode_payload();
-            self.write_all(&build_message(LOB_READ, self.handle, &read_payload)).await?;
-            let (read_frame, read_resp_payload) = self.read_message().await?;
-            if read_frame.response_code < 0 {
-                return Err(Error::ServerError(self.server_error(&read_frame, &read_resp_payload)));
-            }
-            let read_resp = LobReadResponse::from_bytes(&read_resp_payload)?;
-
-            if read_resp.data.is_empty() {
-                break;
-            }
-
-            if locator.is_clob {
-                let decoded = decode_from_server(self.server_encoding, &read_resp.data);
-                result.extend_from_slice(decoded.as_bytes());
-                let chars = decoded.chars().count() as i32;
-                position += if read_resp.char_len > 0 {
-                    read_resp.char_len as i32
-                } else {
-                    chars
-                };
-            } else {
-                result.extend_from_slice(&read_resp.data);
-                position += read_resp.data.len() as i32;
-            }
-
-            cur_locator.update_cursor(read_resp.cur_file_id, read_resp.cur_page_no, read_resp.total_offset);
-
-            if read_resp.read_over {
-                break;
-            }
-        }
-
-        Ok(result)
+    /// Output parameter values of the last [`Client::call`], decoded: one
+    /// entry per OUT / INOUT parameter, in parameter order; `None` for NULL.
+    /// Composite parameters decode with the type descriptor the server
+    /// reported for them.
+    pub fn output_values(&self) -> Result<Vec<Option<dameng_types::DmValue>>> {
+        Ok(self
+            .last_out_params
+            .iter()
+            .zip(&self.last_out_types)
+            .map(|(raw, (code, desc))| {
+                let raw = raw.as_deref()?;
+                if let Some(desc) = desc {
+                    return dameng_types::complex::decode_out_param(raw, desc, self.server_encoding);
+                }
+                dameng_types::DmValueType::from_type_code(*code)
+                    .and_then(|ty| dameng_types::decode_value(ty, raw, None))
+            })
+            .collect())
     }
 
-    /// [DEPRECATED] No LOBFREE message exists in the official DM protocol.
-    /// Server-side LOB state is reclaimed per transaction/session.
-    #[deprecated(note = "no LOBFREE opcode exists in the DM protocol")]
-    pub async fn free_lob(&mut self, _locator: &dameng_types::LobLocator) -> Result<()> {
-        wire_op!(self, self.free_lob_inner(_locator).await)
-    }
-
-    async fn free_lob_inner(&mut self, _locator: &dameng_types::LobLocator) -> Result<()> {
-        Ok(())
-    }
 
     /// Gracefully close the connection to the server.
     ///

@@ -5,6 +5,8 @@
 
 pub mod row_ext;
 
+use dameng_protocol::message::bind::ValueForm;
+
 pub use dameng_macros::FromRow;
 
 /// Trait for decoding a database row into a Rust type.
@@ -46,6 +48,9 @@ fn value_text(value: &dameng_types::DmValue) -> String {
 fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::BindParam {
     match value {
         dameng_types::DmValue::Int(i) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "INT".to_string(),
             type_code: 7,
             precision: 0,
@@ -54,6 +59,9 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
             value: Some(i.to_le_bytes().to_vec()),
         },
         dameng_types::DmValue::BigInt(i) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "BIGINT".to_string(),
             type_code: 8,
             precision: 0,
@@ -62,6 +70,9 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
             value: Some(i.to_le_bytes().to_vec()),
         },
         dameng_types::DmValue::SmallInt(i) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "SMALLINT".to_string(),
             type_code: 6,
             precision: 0,
@@ -70,6 +81,9 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
             value: Some(i.to_le_bytes().to_vec()),
         },
         dameng_types::DmValue::TinyInt(i) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "TINYINT".to_string(),
             type_code: 5,
             precision: 0,
@@ -78,6 +92,9 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
             value: Some(i.to_le_bytes().to_vec()),
         },
         dameng_types::DmValue::Float(f) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "FLOAT".to_string(),
             type_code: 10,
             precision: 0,
@@ -86,6 +103,9 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
             value: Some(f.to_le_bytes().to_vec()),
         },
         dameng_types::DmValue::Double(d) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "DOUBLE".to_string(),
             type_code: 11,
             precision: 0,
@@ -94,6 +114,9 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
             value: Some(d.to_le_bytes().to_vec()),
         },
         dameng_types::DmValue::Text(s) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "VARCHAR".to_string(),
             type_code: 2,
             precision: s.len() as i32,
@@ -102,6 +125,9 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
             value: Some(s.into_bytes()),
         },
         dameng_types::DmValue::Bytea(b) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "VARBINARY".to_string(),
             type_code: 18,
             precision: 0,
@@ -110,6 +136,9 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
             value: Some(b),
         },
         dameng_types::DmValue::Boolean(b) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "BIT".to_string(),
             type_code: 3,
             precision: 0,
@@ -118,6 +147,9 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
             value: Some(vec![if b { 1 } else { 0 }]),
         },
         dameng_types::DmValue::Null => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "INT".to_string(),
             type_code: 7,
             precision: 0,
@@ -126,6 +158,9 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
             value: None,
         },
         dameng_types::DmValue::Decimal(d) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "DECIMAL".to_string(),
             type_code: 9,
             precision: 0,
@@ -138,6 +173,9 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
         // values above; the server re-types the value to the declared
         // parameter type.
         dameng_types::DmValue::IntervalYm(i) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "INTERVAL YEAR TO MONTH".to_string(),
             type_code: 20,
             precision: 12,
@@ -146,6 +184,9 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
             value: Some(i.to_string().into_bytes()),
         },
         dameng_types::DmValue::IntervalDs(i) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "INTERVAL DAY TO SECOND".to_string(),
             type_code: 21,
             precision: 24,
@@ -158,6 +199,9 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
         // they came from (BLOB, scale 5).
         dameng_types::DmValue::Array { ref type_name, .. }
         | dameng_types::DmValue::Struct { ref type_name, .. } => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: type_name.clone(),
             type_code: 12,
             precision: 0,
@@ -166,6 +210,9 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
             value: Some(value_text(&value).into_bytes()),
         },
         dameng_types::DmValue::LobLocator(loc) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: if loc.is_clob {
                 "CLOB".to_string()
             } else {
@@ -178,6 +225,9 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
             value: Some(loc.raw.to_vec()),
         },
         dameng_types::DmValue::Date(d) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "DATE".to_string(),
             type_code: 14,
             precision: 0, scale: 0,
@@ -185,6 +235,9 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
             value: Some(d.format("%Y-%m-%d").to_string().into_bytes()),
         },
         dameng_types::DmValue::Time(t) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "TIME".to_string(),
             type_code: 15,
             precision: 0, scale: 0,
@@ -192,6 +245,9 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
             value: Some(t.format("%H:%M:%S").to_string().into_bytes()),
         },
         dameng_types::DmValue::Timestamp(ts) => dameng_protocol::message::BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "TIMESTAMP".to_string(),
             type_code: 16,
             precision: 0, scale: 0,

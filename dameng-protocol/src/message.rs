@@ -69,6 +69,10 @@ pub mod msg_type {
     /// BIND - Legacy bind parameters and execute (client->server)
     pub const BIND: u8 = 13;
     /// BIND_EXEC2 - Bind parameters and execute with EXEC2 protocol (client->server)
+    /// BIND_EXEC2 / parameter declaration — declares a prepared statement's
+    /// parameters before off-row data is streamed with PUT_DATA (go-dm
+    /// Dm_build_378 = 90, observed on the wire: body = the descriptors, no
+    /// values; the server answers with the parameter metadata again).
     pub const BIND_EXEC2: u8 = 90;
     /// CLOSE - Close statement (client->server)
     pub const CLOSE: u8 = 20;
@@ -80,19 +84,14 @@ pub mod msg_type {
     pub const SET_ISOLATION: u8 = 52;
     /// OPTIMIZED_PREPARE_EXEC - Optimized prepare-and-execute path (client->server)
     pub const OPTIMIZED_PREPARE_EXEC: u8 = 91;
-    /// LOB_GETLEN - Get LOB length (client->server) — Dm_build_32 = 29 (zq.go:83-89)
+    /// LOB_GETLEN - Length of a LOB (client->server) — go-dm Dm_build_370 = 29
     pub const LOB_GETLEN: u8 = 29;
-    /// LOB_TRUNCATE - Truncate a LOB (client->server) — Dm_build_34 = 31.
-    /// NOTE: the old constant named LOB_GETLEN=31 actually sent LOBTRUNCATE,
-    /// making every off-row LOB read a destructive round-trip.
+    /// LOB_SETDATA - Write a chunk into a LOB (client->server) — go-dm Dm_build_371 = 30
+    pub const LOB_SETDATA: u8 = 30;
+    /// LOB_TRUNCATE - Cut a LOB to a length (client->server) — go-dm Dm_build_372 = 31
     pub const LOB_TRUNCATE: u8 = 31;
-    /// LOB_READ - Read LOB data chunk (client->server) — Dm_build_35 = 32
+    /// LOB_READ - Read a chunk of a LOB (client->server) — go-dm Dm_build_373 = 32
     pub const LOB_READ: u8 = 32;
-    /// LOB_FREE - [DEAD] no LOBFREE message exists in the official driver;
-    /// server-side LOB state is reclaimed per transaction/session. Kept only
-    /// for API compatibility — do not use.
-    #[deprecated(note = "no LOBFREE opcode exists in the DM protocol; 29 is LOBGETLEN")]
-    pub const LOB_FREE: u8 = 29;
 }
 
 /// DM data type codes.

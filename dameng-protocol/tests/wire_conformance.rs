@@ -5,7 +5,7 @@
 //! live DM 8.1.2.128 server via scripts/capture_fixtures.py.
 
 use dameng_protocol::message::{
-    encode_ope_frame, BindExec2Message, BindParam, ExecResponse, ParameterDirection,
+    encode_ope_frame, BindExec2Message, BindParam, ExecResponse, ParameterDirection, ValueForm,
 };
 use dameng_types::encoding::ServerEncoding;
 
@@ -49,6 +49,9 @@ fn hex(s: &str) -> Vec<u8> {
 #[test]
 fn bind_exec2_null_and_offrow_markers_match_go() {
     let null_param = BindParam {
+        descriptor: None,
+        deferred: None,
+        form: ValueForm::Plain,
         type_name: "INT".into(),
         type_code: 7,
         precision: 0,
@@ -57,6 +60,9 @@ fn bind_exec2_null_and_offrow_markers_match_go() {
         value: None,
     };
     let big_param = BindParam {
+        descriptor: None,
+        deferred: None,
+        form: ValueForm::Plain,
         type_name: "VARCHAR".into(),
         type_code: 2,
         precision: 0,
@@ -89,6 +95,9 @@ fn bind_exec2_null_and_offrow_markers_match_go() {
 #[test]
 fn bind_exec2_io_type_in_is_zero_and_payload_starts_with_descriptors() {
     let p = BindParam {
+        descriptor: None,
+        deferred: None,
+        form: ValueForm::Plain,
         type_name: "INT".into(),
         type_code: 7,
         precision: 0,
@@ -109,6 +118,9 @@ fn bind_exec2_io_type_in_is_zero_and_payload_starts_with_descriptors() {
 #[test]
 fn bind_exec2_options_live_in_frame_header_not_payload() {
     let p = BindParam {
+        descriptor: None,
+        deferred: None,
+        form: ValueForm::Plain,
         type_name: "INT".into(),
         type_code: 7,
         precision: 0,

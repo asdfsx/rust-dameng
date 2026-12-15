@@ -11,7 +11,12 @@
 //! without infrastructure.
 
 use dameng::Client;
+use dameng_types::DmValue;
 use std::time::Duration;
+
+fn env(k: &str, d: &str) -> String {
+    std::env::var(k).unwrap_or_else(|_| d.to_string())
+}
 
 fn connect() -> Result<Client, Box<dyn std::error::Error>> {
     let host = std::env::var("DM_HOST").unwrap_or_else(|_| "127.0.0.1".into());
@@ -652,3 +657,315 @@ fn empty_result_set_has_no_rows() {
         assert_eq!(rs.rows.len(), 1);
         drop_procedures(&mut c);
     }
+
+
+// ===== go-dm gap #7 (composite parameters) and #8 (LOB), added together =====
+
+/// Fixtures: collection / object / record types, a table with composite
+/// columns, procedures taking and returning them, and a LOB table.
+fn setup_composite_lob_fixtures(c: &mut dameng::Client) {
+    let sqls = [
+        "DROP PROCEDURE DM_RT_CP_PV",
+        "DROP PROCEDURE DM_RT_CP_PP",
+        "DROP PROCEDURE DM_RT_CP_PO",
+        "DROP PROCEDURE DM_RT_CP_PNO",
+        "DROP TABLE DM_RT_CP",
+        "DROP TABLE DM_RT_LB",
+        "DROP TYPE DM_RT_CP_PERSON_ARR",
+        "DROP TYPE DM_RT_CP_BIG",
+        "DROP TYPE DM_RT_CP_PERSON",
+        "DROP TYPE DM_RT_CP_INT_ARR",
+        "DROP TYPE DM_RT_CP_NT",
+        "DROP TYPE DM_RT_CP_REC",
+        "CREATE TYPE DM_RT_CP_INT_ARR AS VARRAY(10) OF INT",
+        "CREATE TYPE DM_RT_CP_PERSON AS OBJECT (NAME VARCHAR(20), AGE INT)",
+        "CREATE TYPE DM_RT_CP_PERSON_ARR AS VARRAY(5) OF DM_RT_CP_PERSON",
+        "CREATE TYPE DM_RT_CP_BIG AS VARRAY(100) OF VARCHAR(200)",
+        "CREATE TYPE DM_RT_CP_NT AS TABLE OF VARCHAR(30)",
+        "CREATE TYPE DM_RT_CP_REC AS RECORD (A INT, B VARCHAR(10))",
+        "CREATE TABLE DM_RT_CP (ID INT, A DM_RT_CP_INT_ARR, P DM_RT_CP_PERSON, PA DM_RT_CP_PERSON_ARR, NT DM_RT_CP_NT, BIG DM_RT_CP_BIG)",
+        "CREATE OR REPLACE PROCEDURE DM_RT_CP_PV (A IN DM_RT_CP_INT_ARR, N OUT INT) AS BEGIN N := A.COUNT; END;",
+        "CREATE OR REPLACE PROCEDURE DM_RT_CP_PP (R IN DM_RT_CP_REC, N OUT INT) AS BEGIN N := R.A; END;",
+        "CREATE OR REPLACE PROCEDURE DM_RT_CP_PO (P IN DM_RT_CP_PERSON, N OUT INT) AS BEGIN N := 1; END;",
+        "CREATE OR REPLACE PROCEDURE DM_RT_CP_PNO (A OUT DM_RT_CP_NT) AS BEGIN A := DM_RT_CP_NT('x','y'); END;",
+        "CREATE TABLE DM_RT_LB (ID INT, B BLOB, C CLOB)",
+    ];
+    for sql in sqls {
+        // the drops fail when nothing is left over; only the creates assert
+        let _ = c.execute(sql);
+    }
+}
+
+fn cell(rs: &dameng::ResultSet, r: usize, col: usize) -> DmValue {
+    rs.rows[r].get(col, &rs.columns).unwrap_or(DmValue::Null)
+}
+
+fn cell_text(rs: &dameng::ResultSet, r: usize, col: usize) -> String {
+    rs.rows[r].get_str(col).unwrap_or_default()
+}
+
+/// The bytes of a LOB cell: inline data, or the content its locator points at.
+fn lob_bytes(c: &mut dameng::Client, v: DmValue) -> Vec<u8> {
+    match v {
+        DmValue::LobLocator(ref l) => c.read_lob(l).expect("read"),
+        DmValue::Bytea(ref b) => b.clone(),
+        DmValue::Text(ref s) => s.as_bytes().to_vec(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// go-dm gap #7: composite values as parameters. A composite column binds as
+/// BLOB with scale 5 — magic + check descriptor + object, streamed off-row
+/// past 2048 bytes — byte-identical to what go-dm sends (wire-compared).
+#[test]
+fn composite_parameters_bind_columns() {
+    let Some(mut c) = gated() else { return };
+    setup_composite_lob_fixtures(&mut c);
+    let person = DmValue::structure("DM_RT_CP_PERSON", [DmValue::Text("eve".into()), DmValue::Int(41)]);
+    let people = DmValue::array(
+        "DM_RT_CP_PERSON_ARR",
+        [DmValue::structure("DM_RT_CP_PERSON", [DmValue::Text("frank".into()), DmValue::Null]), DmValue::Null],
+    );
+    let nested = DmValue::array("DM_RT_CP_NT", [DmValue::Text("中文".into()), DmValue::Null, DmValue::Text("e".into())]);
+    let empty = DmValue::array("DM_RT_CP_INT_ARR", Vec::<DmValue>::new());
+    let big = DmValue::array("DM_RT_CP_BIG", (1..=12).map(|i| DmValue::Text(format!("{}_{}", "y".repeat(190), i))).collect::<Vec<_>>());
+    for (sql, params) in [
+        ("INSERT INTO DM_RT_CP VALUES (?, ?, ?, ?, ?, ?)", vec![DmValue::Int(9), DmValue::array("DM_RT_CP_INT_ARR", [4, 5, 6]), person.clone(), people.clone(), nested.clone(), DmValue::Null]),
+        ("INSERT INTO DM_RT_CP (ID, A) VALUES (?, ?)", vec![DmValue::Int(10), empty.clone()]),
+        ("INSERT INTO DM_RT_CP (ID, BIG) VALUES (?, ?)", vec![DmValue::Int(11), big.clone()]),
+        ("UPDATE DM_RT_CP SET NT = ? WHERE ID = 10", vec![nested.clone()]),
+    ] {
+        let refs: Vec<&dyn dameng_types::ToDmValue> = params.iter().map(|p| p as &dyn dameng_types::ToDmValue).collect();
+        c.execute_with_params(sql, &refs).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    c.execute("COMMIT").expect("commit");
+    let rs = c.query("SELECT ID, A, P, PA, NT, BIG FROM DM_RT_CP WHERE ID >= 9 ORDER BY ID").expect("select");
+    assert_eq!(rs.rows.len(), 3);
+    let row = |r: usize| (0..6).map(|col| cell_text(&rs, r, col)).collect::<Vec<_>>();
+    let texts = row(0);
+    assert_eq!(&texts[..5], ["9", "DM_RT_CP_INT_ARR(4,5,6)", "DM_RT_CP_PERSON(eve,41)",
+        "DM_RT_CP_PERSON_ARR(DM_RT_CP_PERSON(frank,NULL),NULL)", "DM_RT_CP_NT(中文,NULL,e)"]);
+    // a NULL composite cell has no text form
+    assert!(texts[5].is_empty() || texts[5] == "NULL");
+    let texts = row(1);
+        assert_eq!(texts[0], "10");
+        assert_eq!(texts[1], "DM_RT_CP_INT_ARR()");
+        // NULL composite cells have no text form
+        assert!(texts[2].is_empty() || texts[2] == "NULL");
+        assert!(texts[3].is_empty() || texts[3] == "NULL");
+        assert_eq!(texts[4], "DM_RT_CP_NT(中文,NULL,e)");
+        assert!(texts[5].is_empty() || texts[5] == "NULL");
+    match cell(&rs, 2, 5) {
+        DmValue::LobLocator(loc) => {
+            let desc = rs.columns[5].type_desc.clone().expect("descriptor");
+            let v = c.read_composite(&loc, &desc).expect("read composite");
+            let DmValue::Array { items, .. } = &v else { panic!("{v:?}") };
+            assert_eq!(items.len(), 12);
+            assert_eq!(items[11], DmValue::Text(format!("{}_12", "y".repeat(190))));
+        }
+        other => panic!("expected a locator, got {other:?}"),
+    }
+}
+
+/// Composite procedure parameters: a CLASS / RECORD parameter carries the
+/// packed type descriptor after its bind descriptor and the bare object as
+/// value; OUT values decode with the server's descriptor.
+#[test]
+fn composite_parameters_bind_procedures() {
+    let Some(mut c) = gated() else { return };
+    setup_composite_lob_fixtures(&mut c);
+    c.execute("CREATE OR REPLACE PROCEDURE DM_RT_CP_PI (N IN INT, M OUT INT) AS BEGIN M := N * 2; END;").expect("create proc");
+    let cases: [(&str, DmValue, DmValue); 5] = [
+        ("CALL DM_RT_CP_PI(?, ?)", DmValue::Int(21), DmValue::Int(42)),
+        ("CALL DM_RT_CP_PV(?, ?)", DmValue::array("DM_RT_CP_INT_ARR", [7, 8]), DmValue::Int(2)),
+        ("CALL DM_RT_CP_PP(?, ?)", DmValue::structure("DM_RT_CP_REC", [DmValue::Int(3), DmValue::Text("zz".into())]), DmValue::Int(3)),
+        ("CALL DM_RT_CP_PO(?, ?)", DmValue::structure("DM_RT_CP_PERSON", [DmValue::Text("gina".into()), DmValue::Int(50)]), DmValue::Int(1)),
+        ("CALL DM_RT_CP_PNO(?)", DmValue::Null, DmValue::array("DM_RT_CP_NT", ["x", "y"])),
+    ];
+    for (sql, input, expected) in cases {
+        let sets = if matches!(input, DmValue::Null) {
+            c.call(sql, &[&None::<i32>])
+        } else {
+            c.call(sql, &[&input, &None::<i32>])
+        }
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(sets.is_empty(), "{sql}");
+        assert_eq!(c.output_values().expect("output values"), vec![Some(expected)], "{sql}");
+    }
+}
+
+/// A value that does not fit the server's descriptor is refused by the
+/// driver with code 6007 (go-dm ECGO_DATA_CONVERTION_ERROR) before anything
+/// reaches the server, and the connection stays usable.
+#[test]
+fn composite_parameter_errors_are_reported() {
+    let Some(mut c) = gated() else { return };
+    setup_composite_lob_fixtures(&mut c);
+    let too_long = DmValue::array("DM_RT_CP_INT_ARR", (1..=11).map(DmValue::Int).collect::<Vec<_>>());
+    let err = c.execute_with_params("INSERT INTO DM_RT_CP (ID, A) VALUES (?, ?)", &[&1i32, &too_long]).expect_err("11 elements for VARRAY(10)");
+    assert!(
+            matches!(err, dameng::Error::ServerError(ref se) if se.code == 6007)
+                || matches!(err, dameng::Error::Protocol(dameng_protocol::Error::ServerError(ref se)) if se.code == 6007),
+            "{err}"
+        );
+    let wrong_shape = DmValue::array("DM_RT_CP_INT_ARR", [1]);
+    let err = c.execute_with_params("INSERT INTO DM_RT_CP (ID, P) VALUES (?, ?)", &[&1i32, &wrong_shape]).expect_err("array for an object column");
+    assert!(
+            matches!(err, dameng::Error::ServerError(ref se) if se.code == 6007)
+                || matches!(err, dameng::Error::Protocol(dameng_protocol::Error::ServerError(ref se)) if se.code == 6007),
+            "{err}"
+        );
+    let rs = c.query("SELECT COUNT(*) FROM DM_RT_CP").expect("connection still usable");
+    assert_eq!(cell_text(&rs, 0, 0), "0");
+}
+
+/// go-dm gap #8: LOB parameters stream off-row past 2048 bytes (PUT_DATA,
+/// msg 14, 16000-byte chunks), so LOBs of any size bind; a result LOB is
+/// read by length, chunk or stream — bytes for a BLOB, characters for a CLOB.
+#[test]
+fn lob_parameters_stream_and_reads_are_chunked() {
+    let Some(mut c) = gated() else { return };
+    setup_composite_lob_fixtures(&mut c);
+    let big: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+    let text: String = "达梦dm ".repeat(2_500); // 22500 bytes, 12500 characters
+    c.execute_with_params("INSERT INTO DM_RT_LB VALUES (1, ?, ?)", &[&big, &text]).expect("insert streamed");
+    c.execute_with_params("INSERT INTO DM_RT_LB VALUES (2, ?, ?)", &[&b"small".to_vec(), &"tiny"]).expect("insert inline");
+    c.execute("COMMIT").expect("commit");
+    let rs = c.query("SELECT B, C FROM DM_RT_LB ORDER BY ID").expect("select");
+    let (b, cl) = (cell(&rs, 0, 0), cell(&rs, 0, 1));
+    let (DmValue::LobLocator(blob), DmValue::LobLocator(clob)) = (&b, &cl) else { panic!("{b:?} {cl:?}") };
+    assert_eq!(c.lob_length(blob).unwrap(), 70_000, "BLOB length is in bytes");
+    assert_eq!(c.lob_length(clob).unwrap(), 12_500, "CLOB length is in characters");
+    assert_eq!(c.read_lob(blob).unwrap(), big);
+    assert_eq!(c.read_lob(clob).unwrap(), text.as_bytes());
+    assert_eq!(c.read_lob_chunk(blob, 1000, 10).unwrap().data, big[1000..1010]);
+    let chunk = c.read_lob_chunk(clob, 7, 5).unwrap();
+    assert_eq!(String::from_utf8(chunk.data).unwrap(), text.chars().skip(7).take(5).collect::<String>());
+    assert!(!chunk.read_over);
+    let tail = c.read_lob_chunk(blob, 69_997, 100).unwrap();
+    assert_eq!((tail.data.len(), tail.read_over), (3, true));
+    let mut streamed = Vec::new();
+    for part in c.lob_chunks(blob).expect("chunks") {
+        streamed.extend_from_slice(&part.expect("chunk"));
+    }
+    assert_eq!(streamed, big);
+    let mut streamed = String::new();
+    for part in c.lob_chunks(clob).expect("chunks") {
+        streamed.push_str(std::str::from_utf8(&part.expect("chunk")).unwrap());
+    }
+    assert_eq!(streamed, text);
+    assert_eq!(cell(&rs, 1, 0), DmValue::Bytea(b"small".to_vec()));
+    assert_eq!(cell(&rs, 1, 1), DmValue::Text("tiny".into()));
+}
+
+/// A LOB read from the database binds as a parameter (go-dm
+/// offRowBlobBinder): the driver reads it and sends it like local data.
+#[test]
+fn lob_locator_binds_as_parameter() {
+    let Some(mut c) = gated() else { return };
+    setup_composite_lob_fixtures(&mut c);
+    let big: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+    let text = "达梦dm ".repeat(300);
+    c.execute_with_params("INSERT INTO DM_RT_LB VALUES (1, ?, ?)", &[&big, &text]).expect("insert");
+    c.execute_with_params("INSERT INTO DM_RT_LB VALUES (2, ?, ?)", &[&b"in".to_vec(), &"row"]).expect("insert");
+    c.execute("COMMIT").expect("commit");
+    let rs = c.query("SELECT B, C FROM DM_RT_LB ORDER BY ID").expect("select");
+    for (id, r) in [(11, 0usize), (12, 1)] {
+        let (b, cl) = (cell(&rs, r, 0), cell(&rs, r, 1));
+        assert_eq!(matches!(b, DmValue::LobLocator(_)), r == 0, "{b:?}");
+        c.execute_with_params("INSERT INTO DM_RT_LB VALUES (?, ?, ?)", &[&id, &b, &cl]).unwrap_or_else(|e| panic!("copy {id}: {e}"));
+    }
+    c.execute("COMMIT").expect("commit");
+    let rs = c.query("SELECT ID, B, C FROM DM_RT_LB WHERE ID >= 11 ORDER BY ID").expect("select copies");
+    assert_eq!(rs.rows.len(), 2);
+    assert_eq!(lob_bytes(&mut c, cell(&rs, 0, 1)), big);
+    assert_eq!(lob_bytes(&mut c, cell(&rs, 0, 2)), text.as_bytes());
+    assert_eq!(lob_bytes(&mut c, cell(&rs, 1, 1)), b"in".to_vec());
+    assert_eq!(lob_bytes(&mut c, cell(&rs, 1, 2)), b"row".to_vec());
+}
+
+/// LOBSETDATA / LOBTRUNCATE: a locator from the current transaction writes
+/// into its LOB in place (16000-byte chunks, characters for a CLOB) and cuts
+/// it; the locator follows the LOB to its new location.
+#[test]
+#[ignore = "msg 30/31 in-place writes: go-dm never sends them on the wire and DM 8.1.2.128 \
+    acknowledges but does not apply them (stores zeros); unverified against other versions"]
+fn lob_write_and_truncate_in_transaction() {
+    let Some(mut c) = gated() else { return };
+    setup_composite_lob_fixtures(&mut c);
+    c.execute("INSERT INTO DM_RT_LB VALUES (1, 'aaaaaaaaaa', 'aaaaaaaaaa')").expect("insert");
+    c.execute("COMMIT").expect("commit");
+    c.begin().expect("begin");
+    let rs = c.query("SELECT B, C FROM DM_RT_LB WHERE ID = 1").expect("select");
+    let (mut b, mut cl) = (cell(&rs, 0, 0), cell(&rs, 0, 1));
+    let (DmValue::LobLocator(blob), DmValue::LobLocator(clob)) = (&mut b, &mut cl) else { panic!("{b:?} {cl:?}") };
+    assert_eq!(c.write_lob(blob, 2, b"XYZW").unwrap(), 4);
+    assert_eq!(c.write_lob(clob, 3, "中文").unwrap(), 2);
+    c.commit().expect("commit");
+    let rs = c.query("SELECT B, C FROM DM_RT_LB WHERE ID = 1").expect("re-read");
+    assert_eq!(lob_bytes(&mut c, cell(&rs, 0, 0)), b"aaXYZWaaaa".to_vec());
+    assert_eq!(lob_bytes(&mut c, cell(&rs, 0, 1)), "aaa中文aaaaa".as_bytes().to_vec());
+
+    c.begin().expect("begin");
+    let rs = c.query("SELECT B, C FROM DM_RT_LB WHERE ID = 1").expect("select");
+    let (mut b, mut cl) = (cell(&rs, 0, 0), cell(&rs, 0, 1));
+    let (DmValue::LobLocator(blob), DmValue::LobLocator(clob)) = (&mut b, &mut cl) else { panic!("{b:?} {cl:?}") };
+    let patch = vec![0xABu8; 40_000];
+    assert_eq!(c.write_lob(blob, 1, &patch).unwrap(), 40_000);
+    c.truncate_lob(blob, 20_000).unwrap();
+    let after = c.read_lob(blob).unwrap();
+    assert_eq!(after.len(), 20_000);
+    assert_eq!(&after[..3], &[b'a', 0xAB, 0xAB]);
+    assert!(after[1..20_000].iter().all(|&x| x == 0xAB));
+    assert_eq!(c.write_lob(clob, 4, "替换").unwrap(), 2);
+    c.truncate_lob(clob, 6).unwrap();
+    assert_eq!(c.read_lob(clob).unwrap(), "aaa中文".as_bytes());
+    c.commit().expect("commit");
+    let rs = c.query("SELECT B, C FROM DM_RT_LB WHERE ID = 1").expect("re-read");
+    let after = lob_bytes(&mut c, cell(&rs, 0, 0));
+    assert_eq!(after.len(), 20_000);
+    assert_eq!(lob_bytes(&mut c, cell(&rs, 0, 1)), "aaa中文".as_bytes().to_vec());
+}
+
+/// go-dm lobMode 2: the driver reads every LOB of a result set while its
+/// transaction is still open, so cells hold the content itself and survive
+/// the transaction's end; composite columns decode in the same pass.
+#[test]
+fn lob_mode_fetch_all_materializes_cells() {
+    let Some(mut plain) = gated() else { return };
+    setup_composite_lob_fixtures(&mut plain);
+    let big: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+    let text = "达梦dm ".repeat(3_000);
+    let people = DmValue::array(
+        "DM_RT_CP_PERSON_ARR",
+        (1..=5).map(|i| DmValue::structure("DM_RT_CP_PERSON", [DmValue::Text(format!("p{i}")), DmValue::Int(i)])),
+    );
+    plain.execute_with_params("INSERT INTO DM_RT_LB VALUES (1, ?, ?)", &[&big, &text]).expect("insert");
+    plain.execute_with_params("INSERT INTO DM_RT_CP (ID, PA) VALUES (1, ?)", &[&people]).expect("insert");
+    plain.execute("COMMIT").expect("commit");
+    drop(plain);
+
+    let opts = dameng::config::ConnectOptions::new(&env("DM_HOST", "127.0.0.1"), env("DM_PORT", "5236").parse().unwrap_or(5236), &env("DM_USER", "SYSDBA"), &env("DM_PASS", "SYSDBA001"))
+        .lob_mode(dameng_types::LobMode::FetchAll);
+    assert_eq!(
+        dameng::config::ConnectOptions::from_dsn(&format!("dm://{}:{}@{}:{}/?lobMode=2", env("DM_USER", "SYSDBA"), env("DM_PASS", "SYSDBA001"), env("DM_HOST", "127.0.0.1"), env("DM_PORT", "5236")))
+            .unwrap()
+            .lob_mode,
+        dameng_types::LobMode::FetchAll
+    );
+    let mut c = dameng::Client::connect_with(&opts).expect("connect");
+    let rs = c.query("SELECT ID, B, C FROM DM_RT_LB").expect("select");
+    assert_eq!(cell(&rs, 0, 1), DmValue::Bytea(big.clone()));
+    assert_eq!(cell(&rs, 0, 2), DmValue::Text(text.clone()));
+    c.execute("COMMIT").expect("commit");
+    c.execute("SELECT 1 FROM DUAL").expect("next statement");
+    let rs = c.query("SELECT PA FROM DM_RT_CP WHERE ID = 1").expect("select composite");
+    let v = cell(&rs, 0, 0);
+    let DmValue::Array { items, .. } = &v else { panic!("{v:?}") };
+    assert_eq!(items.len(), 5);
+    assert_eq!(items[4], DmValue::structure("DM_RT_CP_PERSON", [DmValue::Text("p5".into()), DmValue::Int(5)]));
+    assert_eq!(
+        cell_text(&rs, 0, 0),
+        "DM_RT_CP_PERSON_ARR(DM_RT_CP_PERSON(p1,1),DM_RT_CP_PERSON(p2,2),DM_RT_CP_PERSON(p3,3),DM_RT_CP_PERSON(p4,4),DM_RT_CP_PERSON(p5,5))"
+    );
+}

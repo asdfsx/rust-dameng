@@ -5,6 +5,7 @@
 //! - StatementFree (type 4): free a statement handle
 
 use bytes::{BufMut, BytesMut};
+use dameng_types::encoding::ServerEncoding;
 
 use crate::error::Result;
 use crate::frame::FRAME_HEADER_SIZE;
@@ -32,6 +33,9 @@ pub fn bind_param_from_value(v: &dameng_types::DmValue) -> BindParam {
         _ => ("VARCHAR", 2, None, 0),
     };
     BindParam {
+        descriptor: None,
+        deferred: None,
+        form: ValueForm::Plain,
         type_name: type_name.to_string(),
         type_code,
         precision,
@@ -62,6 +66,110 @@ pub fn dm_value_wire_bytes(v: &dameng_types::DmValue) -> Option<Vec<u8>> {
     }
 }
 
+impl BindParam {
+    /// Take the server's type / precision / scale for a parameter (go-dm
+    /// u.go:656-663): the server's view of a `?` wins whenever it reports a
+    /// definite type.
+    pub fn adopt_server_type(&mut self, server: &super::exec::PrepareParam, encoding: ServerEncoding) {
+        if server.type_code != 0 {
+            self.type_code = server.type_code;
+            self.precision = server.precision;
+            self.scale = server.scale;
+            // a merely recommended type gives way to the client's composite kind
+            if !server.exact {
+                if let Some(value) = &self.deferred {
+                    match value {
+                        dameng_types::DmValue::Array { .. } => self.type_code = dameng_types::complex::ARRAY,
+                        dameng_types::DmValue::Struct { .. } => self.type_code = dameng_types::complex::CLASS,
+                        _ => {}
+                    }
+                    if matches!(value, dameng_types::DmValue::Array { .. } | dameng_types::DmValue::Struct { .. }) {
+                        self.precision = 0;
+                        self.scale = 0;
+                    }
+                }
+            }
+        }
+        if let Some(desc) = &server.type_desc {
+            self.adopt_composite(desc, encoding);
+        }
+    }
+
+    /// Describe a composite parameter the way a BIND descriptor expects it
+    /// (go-dm zq.go dm_build_624): CLASS / RECORD / ARRAY parameters carry
+    /// the packed type descriptor and report its size as precision; a
+    /// composite stored as BLOB reports the type's object id.
+    pub fn adopt_composite(&mut self, desc: &dameng_types::TypeDescriptor, encoding: ServerEncoding) {
+        if let Some(precision) = desc.bind_precision(self.type_code, self.scale, encoding) {
+            self.precision = precision;
+            self.descriptor = if self.type_code == 12 { None } else { Some(desc.pack(encoding)) };
+        }
+    }
+
+    /// Turn a deferred value into wire bytes once the statement is prepared.
+    ///
+    /// - a LOB locator: its inline data when the LOB is in-row, otherwise a
+    ///   server-side reference ([`ValueForm::LobCtl`]).
+    /// - a composite (`DmValue::Array` / `DmValue::Struct`): serialized with
+    ///   the parameter's type descriptor `desc`. A composite column (server
+    ///   type BLOB, scale 5) receives the magic + descriptor + object form,
+    ///   a CLASS / RECORD procedure parameter the bare object.
+    pub fn resolve_deferred(
+        &mut self,
+        desc: Option<&dameng_types::TypeDescriptor>,
+        new_lob_flag: bool,
+        db_timezone: i16,
+        encoding: dameng_types::encoding::ServerEncoding,
+    ) -> Result<()> {
+        use dameng_types::complex::{encode_object, encode_object_blob};
+        use dameng_types::DmValue;
+        let Some(value) = self.deferred.take() else {
+            return Ok(());
+        };
+        let conversion = |message: String| {
+            crate::error::Error::ServerError(crate::error::ServerError::new(
+                crate::error::code::DATA_CONVERSION_ERROR,
+                message,
+            ))
+        };
+        match &value {
+            DmValue::LobLocator(loc) => {
+                if self.type_code == 0 {
+                    self.type_code = if loc.is_clob { 19 } else { 12 };
+                }
+                if loc.is_in_row() {
+                    self.value = loc.in_row_data().map(<[u8]>::to_vec);
+                } else {
+                    self.value = Some(loc.control_bytes(new_lob_flag));
+                    self.form = ValueForm::LobCtl;
+                }
+                self.type_name = if loc.is_clob { "CLOB" } else { "BLOB" }.to_string();
+            }
+            DmValue::Array { type_name, .. } | DmValue::Struct { type_name, .. } => {
+                let Some(desc) = desc else {
+                    return Err(conversion(format!(
+                        "parameter {type_name:?}: the server reported no composite type for this parameter"
+                    )));
+                };
+                let bytes = if self.type_code == dameng_types::complex::OBJECT_BLOB && self.scale == dameng_types::complex::COMPLEX_SCALE {
+                    encode_object_blob(&value, desc, db_timezone, encoding)
+                } else {
+                    encode_object(&value, desc, db_timezone, encoding, self.type_code)
+                }
+                .ok_or_else(|| {
+                    conversion(format!(
+                        "parameter of type {}: the value does not fit the server's type descriptor",
+                        desc.name
+                    ))
+                })?;
+                self.value = Some(bytes);
+            }
+            other => self.deferred = Some(other.clone()),
+        }
+        Ok(())
+    }
+}
+
 /// Parameter direction for binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParameterDirection {
@@ -73,9 +181,31 @@ pub enum ParameterDirection {
     InputOutput = 3,
 }
 
+/// How a [`BindParam::value`] is written to the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ValueForm {
+    /// `[u16 len][bytes]`, or `[0xFFFF][i32 len][bytes]` when long.
+    #[default]
+    Plain,
+    /// A server-side LOB reference (go-dm `lobCtl`): `[0xFFFB][control bytes]`
+    /// with no length prefix — the server copies the LOB instead of receiving
+    /// its data.
+    LobCtl,
+}
+
 /// A single parameter to bind.
 #[derive(Debug, Clone)]
 pub struct BindParam {
+    /// A value whose wire form depends on the prepared statement's parameter
+    /// metadata (composite values) or on the negotiated LOB format (locators).
+    /// The client resolves it before binding; `None` once resolved.
+    pub deferred: Option<dameng_types::DmValue>,
+    /// Wire form of `value`.
+    pub form: ValueForm,
+    /// Type descriptor written after this parameter's descriptor in a BIND
+    /// message (go-dm zq.go:1172-1190): set for CLASS / RECORD / ARRAY
+    /// parameters.
+    pub descriptor: Option<Vec<u8>>,
     /// SQL type name (e.g., "INT", "VARCHAR").
     pub type_name: String,
     /// DM type code.
@@ -253,6 +383,9 @@ impl BindExec2Message {
             buf.put_i32_le(param.type_code); // colType (wire code)
             buf.put_i32_le(param.precision); // prec
             buf.put_i32_le(param.scale); // scale
+            if let Some(descriptor) = &param.descriptor {
+                buf.put_slice(descriptor);
+            }
         }
 
         // Parameter values — OUT params contribute none (zq.go:1182-1184).
@@ -263,18 +396,7 @@ impl BindExec2Message {
                     if param.direction == ParameterDirection::Output {
                         continue;
                     }
-                    match &param.value {
-                        None => buf.put_u16_le(0xFFFE),
-                        Some(val) if val.len() > 0xFFFF => {
-                            buf.put_u16_le(0xFFFF);
-                            buf.put_i32_le(val.len() as i32);
-                            buf.put_slice(val);
-                        }
-                        Some(val) => {
-                            buf.put_u16_le(val.len() as u16);
-                            buf.put_slice(val);
-                        }
-                    }
+                    Self::put_value(&mut buf, &param.value, param.form);
                 }
             }
             return buf;
@@ -293,26 +415,33 @@ impl BindExec2Message {
             if param.direction == ParameterDirection::Output {
                 continue;
             }
-            match &param.value {
-                None => {
-                    // NULL marker: 0xFFFE (Dm_build_60, zq.go:139/1186)
-                    buf.put_u16_le(0xFFFE);
-                }
-                Some(val) if val.len() > 0xFFFF => {
-                    // Off-row/long data marker: 0xFFFF (Dm_build_61) + i32 len + data
-                    buf.put_u16_le(0xFFFF);
-                    buf.put_i32_le(val.len() as i32);
-                    buf.put_slice(val);
-                }
-                Some(val) => {
-                    // Regular value: length + data
-                    buf.put_u16_le(val.len() as u16);
-                    buf.put_slice(val);
-                }
-            }
+            Self::put_value(&mut buf, &param.value, param.form);
         }
 
         buf
+    }
+
+    /// Write one parameter value (go-dm zq.go:1201-1246): NULL is `0xFFFE`;
+    /// a value of 0xFF00 bytes or more — the range the markers live in — is
+    /// written as `0xFFFF` + `i32` length; a LOB reference is `0xFFFB` + the
+    /// control bytes with no length prefix.
+    fn put_value(buf: &mut BytesMut, value: &Option<Vec<u8>>, form: ValueForm) {
+        match (value, form) {
+            (Some(val), ValueForm::LobCtl) => {
+                buf.put_u16_le(0xFFFB);
+                buf.put_slice(val);
+            }
+            (None, _) => buf.put_u16_le(0xFFFE),
+            (Some(val), ValueForm::Plain) if val.len() >= 0xFF00 => {
+                buf.put_u16_le(0xFFFF);
+                buf.put_i32_le(val.len() as i32);
+                buf.put_slice(val);
+            }
+            (Some(val), ValueForm::Plain) => {
+                buf.put_u16_le(val.len() as u16);
+                buf.put_slice(val);
+            }
+        }
     }
 
     /// Encode a complete BIND_EXEC2 frame with the execution options in the
@@ -350,7 +479,9 @@ impl BindExec2Message {
         let max_rows = if self.max_rows <= 0 { i64::MAX } else { self.max_rows };
         frame[o..o + 8].copy_from_slice(&max_rows.to_le_bytes());
         o += 8; // 48
-        frame[o] = 0; // bdta off (this client parses the default row format)
+        // bdta stays off: with it on the exec answer switches to the BDTA
+        // layout, which this client does not parse (affected rows read 0);
+        // LOB binds store correctly with it off (verified live)
         o += 1; // 49
         frame[o] = 0; // continueBatchOnError
         o += 1; // 50
@@ -461,6 +592,9 @@ mod tests {
     #[test]
     fn test_bind_encode_with_param() {
         let params = vec![BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "INT".to_string(),
             type_code: 4,
             precision: 0,
@@ -487,6 +621,9 @@ mod tests {
     fn test_bind_multiple_params() {
         let params = vec![
             BindParam {
+                descriptor: None,
+                deferred: None,
+                form: ValueForm::Plain,
                 type_name: "INT".to_string(),
                 type_code: 4,
                 precision: 0,
@@ -495,6 +632,9 @@ mod tests {
                 value: Some(vec![1, 0, 0, 0]),
             },
             BindParam {
+                descriptor: None,
+                deferred: None,
+                form: ValueForm::Plain,
                 type_name: "VARCHAR".to_string(),
                 type_code: 3,
                 precision: 0,
@@ -511,6 +651,9 @@ mod tests {
     #[test]
     fn test_bind_param_fields() {
         let param = BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "BIGINT".to_string(),
             type_code: 5,
             precision: 19,
@@ -525,6 +668,9 @@ mod tests {
     #[test]
     fn test_bind_encode_vchar_param() {
         let params = vec![BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "VARCHAR".to_string(),
             type_code: 3,
             precision: 0,
@@ -566,6 +712,9 @@ mod tests {
     fn test_bind_exec2_encode_with_params() {
         let params = vec![
             BindParam {
+                descriptor: None,
+                deferred: None,
+                form: ValueForm::Plain,
                 type_name: "INT".to_string(),
                 type_code: 7, // wire INT
                 precision: 0,
@@ -574,6 +723,9 @@ mod tests {
                 value: Some(42i32.to_le_bytes().to_vec()),
             },
             BindParam {
+                descriptor: None,
+                deferred: None,
+                form: ValueForm::Plain,
                 type_name: "VARCHAR".to_string(),
                 type_code: 2, // wire VARCHAR
                 precision: 0,
@@ -600,6 +752,9 @@ mod tests {
     #[test]
     fn test_bind_exec2_null_param() {
         let params = vec![BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "INT".to_string(),
             type_code: 7, // wire INT
             precision: 0,
@@ -626,6 +781,9 @@ mod tests {
     #[test]
     fn test_bind_exec2_output_param() {
         let params = vec![BindParam {
+            descriptor: None,
+            deferred: None,
+            form: ValueForm::Plain,
             type_name: "INT".to_string(),
             type_code: 7, // wire INT
             precision: 0,

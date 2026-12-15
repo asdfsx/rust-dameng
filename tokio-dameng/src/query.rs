@@ -4,6 +4,7 @@
 //! for type-safe query execution.
 
 use crate::client::Client;
+use dameng_protocol::message::bind::ValueForm;
 use crate::error::{Error, Result};
 use crate::row::ResultSet;
 use dameng_protocol::Row;
@@ -39,6 +40,9 @@ impl<'a> Query<'a> {
         match value.into() {
             dameng_types::DmValue::Int(i) => {
                 self.params.push(dameng_protocol::message::BindParam {
+                    descriptor: None,
+                    deferred: None,
+                    form: ValueForm::Plain,
                     type_name: "INT".to_string(),
                     type_code: 7,
                     precision: 0,
@@ -49,6 +53,9 @@ impl<'a> Query<'a> {
             }
             dameng_types::DmValue::BigInt(i) => {
                 self.params.push(dameng_protocol::message::BindParam {
+                    descriptor: None,
+                    deferred: None,
+                    form: ValueForm::Plain,
                     type_name: "BIGINT".to_string(),
                     type_code: 5,
                     precision: 0,
@@ -59,6 +66,9 @@ impl<'a> Query<'a> {
             }
             dameng_types::DmValue::Text(s) => {
                 self.params.push(dameng_protocol::message::BindParam {
+                    descriptor: None,
+                    deferred: None,
+                    form: ValueForm::Plain,
                     type_name: "VARCHAR".to_string(),
                     type_code: 3,
                     precision: s.len() as i32,
@@ -69,6 +79,9 @@ impl<'a> Query<'a> {
             }
             dameng_types::DmValue::Null => {
                 self.params.push(dameng_protocol::message::BindParam {
+                    descriptor: None,
+                    deferred: None,
+                    form: ValueForm::Plain,
                     type_name: "INT".to_string(),
                     type_code: 7,
                     precision: 0,
@@ -79,6 +92,9 @@ impl<'a> Query<'a> {
             }
             _ => {
                 self.params.push(dameng_protocol::message::BindParam {
+                    descriptor: None,
+                    deferred: None,
+                    form: ValueForm::Plain,
                     type_name: "VARCHAR".to_string(),
                     type_code: 3,
                     precision: 0,

@@ -97,7 +97,6 @@ const ORACLE_FLOAT_SCALE_MASK: i32 = 0x81;
 pub const NULL_MARKER: u16 = 0xFFFE; // Dm_build_60 (zq.go:1496-1505)
 pub const OFFROW_MARKER: u16 = 0xFFFF; // Dm_build_65
 
-const NBLOB_HEAD_IN_ROW: u8 = 0x01; // LOB_IN_ROW (zn.go/k.go)
 
 // ---------------------------------------------------------------------------
 // execRetInfo
@@ -242,31 +241,13 @@ impl Row {
         ))
     }
 
-/// NBLOB in-row head sizes (go-dm zn.go:28-32): the basic head is
-/// flag(1) + blob_id(8) + len(4) = 13; the extended head appended by
-/// NewLobFlag=1 sessions (which this driver always logs in with) adds
-/// out-row locator + table/column/row ids + FPA address, totalling 43.
-const NBLOB_INROW_HEAD_SIZE: usize = 13;
-const NBLOB_EX_HEAD_SIZE: usize = 43;
-
 /// Strip the NBLOB head of an in-row LOB cell, returning the payload.
 ///
 /// Both head layouts carry `len` at offset 9; the basic head is 13 bytes
 /// and the extended one 43, so the cell length tells them apart exactly:
 /// basic = 13 + len, extended = 43 + len.
 fn lob_in_row(cell: &[u8]) -> Option<&[u8]> {
-    if cell.len() < Self::NBLOB_INROW_HEAD_SIZE || cell[0] != NBLOB_HEAD_IN_ROW {
-        return None;
-    }
-    let len = i32::from_le_bytes(cell[9..13].try_into().unwrap()) as usize;
-    let head = if cell.len() >= Self::NBLOB_EX_HEAD_SIZE + len {
-        Self::NBLOB_EX_HEAD_SIZE
-    } else if cell.len() >= Self::NBLOB_INROW_HEAD_SIZE + len {
-        Self::NBLOB_INROW_HEAD_SIZE
-    } else {
-        return None;
-    };
-    Some(&cell[head..head + len])
+    dameng_types::lob_in_row_data(cell)
 }
 
     fn is_lob_type(&self, idx: usize) -> bool {
@@ -1213,8 +1194,47 @@ pub(crate) fn parse_type_descriptors(
     Ok(())
 }
 
-/// Whether a cell of a composite column holds its value in-row (as opposed
-/// to an out-of-row LOB locator).
-pub(crate) fn complex_in_row<'a>(cell: &'a [u8]) -> Option<&'a [u8]> {
-    Row::lob_in_row(cell)
+#[cfg(test)]
+mod pno_tests {
+    use super::*;
+
+    /// The DM 8.1.2.128 answer to `CALL DM_RT_CP_PNO(?)` (OUT nested-table
+    /// parameter), captured through a frame proxy: an ACK whose payload is
+    /// the OUT value — a 23-byte length-prefixed collection cell.
+    #[test]
+    fn pno_reply_parses_out_params() {
+        let header = bytes_hex("0c 00 00 00 bb 00 19 00 00 00 00 00 00 00 00 00 00 00 00 ae a2 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 83 50 00 00 00 00 00 00 00 01 00 00 00");
+        let payload = bytes_hex("17 00 00 17 00 00 00 02 00 02 00 02 00 00 00 00 01 01 00 78 00 01 01 00 79");
+        let resp = ExecResponse::from_wire(&header[20..64], &payload, ServerEncoding::Utf8).unwrap();
+        assert_eq!(resp.out_params.len(), 1);
+        assert!(resp.out_params[0].is_some(), "out param data expected");
+        let raw = resp.out_params[0].clone().unwrap();
+        let desc = descriptor_of_nested_table();
+        let v = dameng_types::complex::decode_out_param(&raw, &desc, ServerEncoding::Utf8).unwrap();
+        assert_eq!(v, DmValue::array("DM_RT_CP_NT", [DmValue::Text("x".into()), DmValue::Text("y".into())]));
+    }
+
+    fn descriptor_of_nested_table() -> dameng_types::TypeDescriptor {
+        use dameng_types::complex::*;
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&CLASS.to_le_bytes());
+        wire.extend_from_slice(&(11i16).to_le_bytes());
+        wire.extend_from_slice(b"DM_RT_CP_NT");
+        wire.extend_from_slice(&[0; 8]);
+        wire.extend_from_slice(&4i32.to_le_bytes());
+        wire.extend_from_slice(&[0; 4 + 8]);
+        wire.extend_from_slice(&0u16.to_le_bytes());
+        wire.extend_from_slice(&collection::NESTED_TABLE.to_le_bytes());
+        wire.extend_from_slice(&i32::MAX.to_le_bytes());
+        wire.extend_from_slice(&2i32.to_le_bytes()); // VARCHAR
+        wire.extend_from_slice(&120i32.to_le_bytes());
+        wire.extend_from_slice(&0i32.to_le_bytes());
+        let mut cur = 0;
+        TypeDescriptor::unpack(&wire, &mut cur, ServerEncoding::Utf8).unwrap()
+    }
+
+    fn bytes_hex(s: &str) -> Vec<u8> {
+        let hex: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+        hex.as_bytes().chunks(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap()).collect()
+    }
 }

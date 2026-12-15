@@ -33,6 +33,11 @@ pub struct ConnectOptions {
     pub connect_timeout: Option<Duration>,
     /// Auto-commit mode (default: true).
     pub auto_commit: bool,
+    /// Where result-set LOB cells are once a statement has run: locators to
+    /// read on demand (default), or the content itself, read by the driver
+    /// while the statement's transaction is still open (go-dm `lobMode`
+    /// 1 / 2; DSN `lobMode=1|2`).
+    pub lob_mode: dameng_types::LobMode,
     /// Transaction isolation level (default: ReadCommitted).
     pub isolation_level: IsolationLevel,
     /// SSL client-certificate directory (dmPython `ssl_path` semantics:
@@ -68,6 +73,7 @@ impl ConnectOptions {
             max_row_size: None,
             connect_timeout: None,
             auto_commit: true,
+            lob_mode: dameng_types::LobMode::default(),
             isolation_level: IsolationLevel::ReadCommitted,
             ssl_path: None,
             ssl_pwd: None,
@@ -147,6 +153,12 @@ impl ConnectOptions {
         self
     }
 
+    /// Set the LOB mode (see [`ConnectOptions::lob_mode`]).
+    pub fn lob_mode(mut self, lob_mode: dameng_types::LobMode) -> Self {
+        self.lob_mode = lob_mode;
+        self
+    }
+
     /// Set the transaction isolation level.
     pub fn isolation_level(mut self, level: IsolationLevel) -> Self {
         self.isolation_level = level;
@@ -164,6 +176,7 @@ impl ConnectOptions {
     /// - `max_row_size`: Maximum row size
     /// - `connect_timeout`: Connection timeout in seconds
     /// - `auto_commit`: Auto-commit mode ("true" or "false")
+    /// - `lobMode`: `1` = LOB cells as locators (default), `2` = LOB content read up front
     /// - `isolation_level`: Transaction isolation level ("read_uncommitted", "read_committed",
     ///   "repeatable_read", "serializable")
     ///
@@ -286,6 +299,17 @@ impl ConnectOptions {
         }
         if let Some(ac) = query_params.get("auto_commit") {
             opts.auto_commit = ac == "true";
+        }
+        if let Some(lm) = query_params.get("lobMode").or_else(|| query_params.get("lob_mode")) {
+            opts.lob_mode = match lm.as_str() {
+                "1" | "locator" => dameng_types::LobMode::Locator,
+                "2" | "fetchAll" | "fetch_all" => dameng_types::LobMode::FetchAll,
+                other => {
+                    return Err(Error::ConfigError(format!(
+                        "invalid lobMode {other:?}: expected 1 (locator) or 2 (fetchAll)"
+                    )))
+                }
+            };
         }
         if let Some(iso) = query_params.get("isolation_level") {
             if let Some(level) = match iso.as_str() {

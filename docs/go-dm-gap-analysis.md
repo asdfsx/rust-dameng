@@ -19,8 +19,8 @@
 | 4 | 每次借用都跑 `SELECT 1 FROM DUAL` 健康探测 | `Pool::get`，每次借用 2 个往返 | database/sql：不在借用时探测；通信错误返回 `ErrBadConn` 由池丢弃连接并在新连接上重试 | **已修复** |
 | 5 | 错误码非结构化 | 查询错误塞进 `QueryFailed(String)`，边界逻辑用 `msg.contains("-2002")` 字符串匹配；`ServerError(i32, String)` 变体闲置 | `DmError{ErrCode, ErrText}`，`Error %d: %s` | **已修复** |
 | 6 | BDTA 行集格式不支持 | `from_wire` 直接返回 Err | 需客户端登录时请求 `isBdtaRS`（默认 false）服务器才发 | **非当前缺口**：本驱动从不请求，该分支不可达；仅在开启 BDTA 做性能优化时才需要 |
-| 7 | 类型覆盖窄 | 无 INTERVAL、ARRAY/CLASS/CURSOR、多结果集（TIME_TZ/DATETIME_TZ 原本已支持） | 全覆盖（`zzn.go:346-433`、`u.go:807-981`） | **第一批已修复**（INTERVAL、`get_bool`、`get_time`）；**第二批已修复**（ARRAY/VARRAY/嵌套表、CLASS/RECORD，含嵌套、空集合、NULL 字段、行外大值）；**第三批已修复**（多结果集、CURSOR 输出参数）；复合类型**参数绑定**与 #8 一起做 |
-| 8 | LOB 能力 | 仅 `read_lob` 一次读全；无分块流式、无 lobMode、无写/截断 | `lobMode 1/2`、`DmBlob` Read/Write/Truncate | 待讨论 |
+| 7 | 类型覆盖窄 | 无 INTERVAL、ARRAY/CLASS/CURSOR、多结果集（TIME_TZ/DATETIME_TZ 原本已支持） | 全覆盖（`zzn.go:346-433`、`u.go:807-981`） | **第一批已修复**（INTERVAL、`get_bool`、`get_time`）；**第二批已修复**（ARRAY/VARRAY/嵌套表、CLASS/RECORD，含嵌套、空集合、NULL 字段、行外大值）；**第三批已修复**（多结果集、CURSOR 输出参数）；**第三批已修复**（多结果集、CURSOR 输出参数、复合参数绑定） |
+| 8 | LOB 能力 | ~~仅 `read_lob` 一次读全；无分块流式、无 lobMode、无写/截断~~ | `lobMode 1/2`、`DmBlob` Read/Write/Truncate | **已修复**（读/流式/lobMode/绑定全覆盖；in-place 写见 #8 详情：官方驱动不发、本服务器不落盘） |
 | 9 | 结果集全量物化 | `query()` 内部 fetch 到底；`fetch_more` 公开但无流式 Rows API | `Rows.Next` 按需分批取 | 待讨论 |
 
 ## P2 功能面
@@ -112,15 +112,28 @@
 - 连接池补上 `call` / `next_result_set` / `read_composite` 委托（`read_composite` 在第二批提交说明中声称已加，实际遗漏）。
 - 测试：`procedure_with_multiple_result_sets`、`cursor_out_parameters`（单游标 300 行跨批、双游标、无游标过程），两个 crate 各一份。
 
+### #8 第三批：LOB 流式参数、lobMode 与写路径
+
+- **流式绑定**：BLOB/CLOB 参数超过 2048 字节（go-dm `Dm_build_463`）不再内联，而是先以 PUT_DATA（msg 14）按 16000 字节分块发送，绑定值占位为 0 长度（go-dm `dm_build_244`）。帧格式逐字节核对过 go-dm 抓包：参数下标在**帧头 @20**（u16），body 为 `i32 长度` + `i32 -1`（扩展 LOB 格式标记）+ 数据。此前实现把下标写进 body、且无声明步骤，服务器一律断连。
+- **参数声明（msg 90）**：流式之前必须发一条"参数描述符"帧（无值，帧头 @20 = 参数个数，go-dm `Dm_build_378`）——抓包对比发现 go-dm 在有行外参数时先发它，否则服务器断连。
+- **扩展 LOB 格式**：会话一律按官方驱动 `NewLobFlag=true` 登录（此前为 false）——msg 14/29/30/31/32 的帧随之使用扩展布局。此前 OFF-ROW 判定还用错类型码（13/14 → 应为 12/19）。
+- **LOB 定位符作参数**：行外定位符先读出内容再按普通数据绑定（go-dm `offRowBlobBinder`）；行内定位符直接取内联数据。
+- **lobMode**：`ConnectOptions::lob_mode` / DSN `lobMode=1|2`（go-dm 同名参数）。`FetchAll`(2) 在取完结果集、事务仍打开时读出全部 LOB 并把单元格改写为内联值——BLOB 为字节、CLOB 为文本、复合列直接解码——事务结束后仍可用。默认 `Locator`(1) 行为不变。
+- **读写 API**：`lob_length`（msg 29）、`read_lob_chunk`（msg 32 单次往返，BLOB 按字节/CLOB 按字符）、`lob_chunks`（sync 迭代器）/`lob_reader`（tokio，32000 字节/16000 字符每块）、`write_lob`（msg 30，16000 字节分块，首/尾块标志）、`truncate_lob`（msg 31）、连接池全部代理。
+- **写入的限制（如实说明）**：`DmBlob.Write` 对**行内** LOB 在 go-dm 中只改本地副本、从不上送（`groupId == -1` 走 `setLocalData`）；行外写（msg 30/31）go-dm 在本服务器上从未发出，因此无法逐字节验证。实测本服务器对 msg 30 "确认写入但落盘为零"。故 `write_lob`/`truncate_lob` 按 go-dm 布局实现并保留，但**行内定位符明确报错**、out-of-row 路径标注未验证；相关测试 `#[ignore]` 并注明原因。要持久化替换整个值，用 UPDATE + 流式参数（已验证）。
+- **新发现的读侧 bug（已修）**：in-row 单元格解码把数据偏移硬编码为 13 字节头；扩展 LOB 格式的头是 43 字节，导致读出全零。现统一走 `lob_in_row_data`（自适应 13/43）。另修正 4 个陈旧的类型码断言（#16 遗留）。
+- **复合参数绑定**（go-dm `DmArray`/`DmStruct` 入参）：参数描述符带打包的类型描述符（CLASS/RECORD/ARRAY 精度 = 打包大小；复合 BLOB 精度 = 对象 id）；值序列化与 go-dm `fromArray`/`fromStruct` 一致（集合 `ctlnToBytes`、ARRAY 5×i32、SARRAY 2×i32、对象 `[0][i32][字段]`、记录 `[i32][字段]`；列形式再包 magic+检查描述符）。OUT 复合参数按服务器描述符解码。服务器对不匹配绑定的反应是断连（一次把测试服务器打崩，重启恢复）——绑定形状已逐字节核对 go-dm。
+- 测试：两个 crate 各 6 个（列绑定、过程调用、错误路径、流式读、定位符绑定、lobMode），`composite_parameters_bind_*` 与 `lob_*` 全绿。
+
 ### #3 连接池接受 ConnectOptions
 
 `Pool::new(opts: ConnectOptions, config)`，所有连接经 `Client::connect_with(&opts)` 创建；重置路径恢复 `opts.auto_commit`。全部调用方已迁移（示例 2 处、测试 1 处、池单测）。
 
 回归测试：`tokio-dameng/tests/async_residual.rs::pool_honours_connect_options`（`auto_commit(false)` 的池连接 INSERT 不提交，另一会话看不到）。
 
-## 验证记录（2026-12-15，#7 第三批完成后）
+## 验证记录（2026-12-15，#7 第三批 + #8 完成后）
 
-- `cargo test --workspace`：dameng 31 ✓ / tokio 20 ✓ / dameng-protocol 126+9 ✓ / dameng-types 33 ✓（+4 个 #16 陈旧断言）。
-- `DM_TEST=1 cargo test -p tokio-dameng --test async_residual`：18/18 ✓。
-- `DM_TEST=1 cargo test -p dameng --test server_roundtrip`：20/20 ✓。
+- `cargo test --workspace`：dameng 31 ✓ / tokio 20 ✓ / dameng-protocol 126+9 ✓ / dameng-types 43 ✓（#16 的 4 个陈旧断言已修正）。
+- `DM_TEST=1 cargo test -p tokio-dameng --test async_residual`：24/24 ✓（1 个 ignore：msg 30/31 未验证）。
+- `DM_TEST=1 cargo test -p dameng --test server_roundtrip`：26/26 ✓（同上 1 个 ignore）。
 - `stress_test` 示例（池并发 4 组）通过；`data_types`、`crud` 示例通过；`async_query` 示例失败为 #18。

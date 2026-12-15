@@ -193,6 +193,75 @@ pub enum DmValue {
     IntervalDs(IntervalDs),
 }
 
+impl DmValue {
+    /// A collection / array value: `TYPE(v1,v2,…)`. Bindable as a
+    /// composite parameter (see `dameng_types::complex`); `type_name` is
+    /// informational — the server's parameter descriptor decides the layout.
+    pub fn array(type_name: impl Into<String>, items: impl IntoIterator<Item = impl Into<DmValue>>) -> Self {
+        DmValue::Array { type_name: type_name.into(), items: items.into_iter().map(Into::into).collect() }
+    }
+
+    /// An object / record value: `TYPE(f1,f2,…)`; one value per field, in
+    /// declaration order. Bindable as a composite parameter.
+    pub fn structure(type_name: impl Into<String>, fields: impl IntoIterator<Item = impl Into<DmValue>>) -> Self {
+        DmValue::Struct { type_name: type_name.into(), fields: fields.into_iter().map(Into::into).collect() }
+    }
+}
+
+impl ToDmValue for DmValue {
+    fn to_dm_value(&self) -> DmValue {
+        self.clone()
+    }
+}
+
+/// One chunk of a LOB as read from the server: `data` is bytes for a BLOB
+/// and UTF-8 text for a CLOB; `read_over` says the LOB ended with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LobChunk {
+    /// The chunk's bytes.
+    pub data: Vec<u8>,
+    /// Whether the LOB ended with this chunk.
+    pub read_over: bool,
+}
+
+/// Where a result set's LOB cells are once the statement has run (go-dm
+/// `lobMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LobMode {
+    /// Cells hold a [`DmValue::LobLocator`]; read the content on demand with
+    /// `read_lob` / `read_lob_chunk` / `lob_chunks` while the statement's
+    /// transaction is still the connection's current one (go-dm lobMode 1).
+    #[default]
+    Locator,
+    /// The driver reads every LOB of a result set right after fetching it, so
+    /// cells hold the content itself — a BLOB as bytes, a CLOB as text, a
+    /// composite decoded — and stay valid after the transaction ends. Costs
+    /// two round trips per LOB (go-dm lobMode 2).
+    FetchAll,
+}
+
+/// NBLOB_HEAD flag of an in-row LOB (go-dm LOB_IN_ROW).
+pub const LOB_IN_ROW_FLAG: u8 = 0x01;
+/// NBLOB_HEAD flag of an out-of-row LOB (go-dm LOB_OFF_ROW).
+pub const LOB_OFF_ROW_FLAG: u8 = 0x02;
+
+/// The inline data of an in-row LOB cell: the head is 43 bytes in the
+/// extended LOB format, 13 in the old one.
+pub fn lob_in_row_data(cell: &[u8]) -> Option<&[u8]> {
+    if cell.len() < 13 || cell[0] != LOB_IN_ROW_FLAG {
+        return None;
+    }
+    let len = i32::from_le_bytes(cell[9..13].try_into().unwrap()) as usize;
+    let head = if cell.len() >= 43 + len {
+        43
+    } else if cell.len() >= 13 + len {
+        13
+    } else {
+        return None;
+    };
+    Some(&cell[head..head + len])
+}
+
 /// A LOB (Large Object) locator returned by the DM server.
 ///
 /// When CLOB/BLOB data exceeds 2048 bytes, DM returns a 16-byte locator
@@ -398,6 +467,73 @@ impl LobLocator {
     /// Check if extended section is present (NewLobFlag).
     pub fn has_extended(&self) -> bool {
         self.raw.len() >= Self::EX_TABLE_ID + 4
+    }
+
+    /// Whether the data travels in the cell itself (`LOB_IN_ROW`, flag 1)
+    /// rather than at an out-of-row location (flag 2).
+    pub fn is_in_row(&self) -> bool {
+        self.raw.first() == Some(&LOB_IN_ROW_FLAG)
+    }
+
+    /// The inline data of an in-row LOB; `None` for an out-of-row locator.
+    pub fn in_row_data(&self) -> Option<&[u8]> {
+        lob_in_row_data(&self.raw)
+    }
+
+    /// Control bytes that reference the LOB server-side (go-dm
+    /// `lob.buildCtlData`): flag `LOB_OFF_ROW`, blob id, length -1, group /
+    /// file / page, then — for the extended LOB format — table, column, row
+    /// and the FPA location. Binding a locator sends these instead of the
+    /// data, and the server copies the LOB.
+    pub fn control_bytes(&self, extended: bool) -> Vec<u8> {
+        let mut out = Vec::with_capacity(if extended { Self::EX_FPA_PAGENO + 4 } else { Self::EX_TABLE_ID });
+        out.push(LOB_OFF_ROW_FLAG);
+        out.extend_from_slice(&self.blob_id().to_le_bytes());
+        out.extend_from_slice(&(-1i32).to_le_bytes()); // length unknown
+        out.extend_from_slice(&self.group_id().to_le_bytes());
+        out.extend_from_slice(&self.file_id().to_le_bytes());
+        out.extend_from_slice(&self.page_no().to_le_bytes());
+        if extended {
+            out.extend_from_slice(&self.tab_id.to_le_bytes());
+            out.extend_from_slice(&self.col_id.to_le_bytes());
+            out.extend_from_slice(&self.row_id().to_le_bytes());
+            out.extend_from_slice(&self.ex_group_id().to_le_bytes());
+            out.extend_from_slice(&self.ex_file_id().to_le_bytes());
+            out.extend_from_slice(&self.ex_page_no().to_le_bytes());
+        }
+        out
+    }
+
+    /// Point the locator at the LOB's new location after a write: a written
+    /// LOB lives out-of-row from then on (go-dm DmBlob.Write).
+    pub fn relocate(
+        &mut self,
+        blob_id: i64,
+        file_id: i16,
+        page_no: i32,
+        cur_file_id: i16,
+        cur_page_no: i32,
+        total_offset: i32,
+    ) {
+        if self.raw.len() < Self::PAGENO + 4 {
+            self.raw.resize(Self::PAGENO + 4, 0);
+        }
+        self.raw[0] = LOB_OFF_ROW_FLAG;
+        self.raw[Self::BLOBID..Self::BLOBID + 8].copy_from_slice(&blob_id.to_le_bytes());
+        self.raw[Self::FILEID..Self::FILEID + 2].copy_from_slice(&file_id.to_le_bytes());
+        self.raw[Self::PAGENO..Self::PAGENO + 4].copy_from_slice(&page_no.to_le_bytes());
+        self.update_cursor(cur_file_id, cur_page_no, total_offset);
+    }
+
+    /// Adopt the blob id the server assigned in a LOBTRUNCATE answer and
+    /// restart the read cursor.
+    pub fn set_blob_id(&mut self, blob_id: i64) {
+        if self.raw.len() < Self::BLOBID + 8 {
+            self.raw.resize(Self::BLOBID + 8, 0);
+        }
+        self.raw[Self::BLOBID..Self::BLOBID + 8].copy_from_slice(&blob_id.to_le_bytes());
+        self.raw[0] = LOB_OFF_ROW_FLAG;
+        self.init_cursor();
     }
 
     /// Update the cursor state from a LOBREAD response.
@@ -1079,17 +1215,14 @@ pub fn decode_value(ty: DmValueType, data: &[u8], lob_meta: Option<(i32, i16)>) 
             // - in_row=0x02: out-of-row LOB locator (needs LOBREAD protocol)
             // - legacy: exactly 16 bytes (old LOB_LOCATOR format)
             if data.len() >= 13 && data[0] == 0x01 {
-                // Inline LOB data - extract actual content
-                let blob_len = if data.len() >= 13 {
-                    u32::from_le_bytes([data[9], data[10], data[11], data[12]]) as usize
-                } else {
-                    0
-                };
-                if 13 + blob_len <= data.len() {
-                    let inline_data = &data[13..13 + blob_len];
-                    String::from_utf8(inline_data.to_vec()).ok().map(DmValue::Text)
-                } else {
-                    None
+                // Inline LOB data: the head is 13 bytes in the old LOB format,
+                // 43 in the extended one (see `lob_in_row_data`).
+                let blob_len = u32::from_le_bytes([data[9], data[10], data[11], data[12]]) as usize;
+                match lob_in_row_data(data) {
+                    Some(inline_data) if inline_data.len() == blob_len => {
+                        String::from_utf8(inline_data.to_vec()).ok().map(DmValue::Text)
+                    }
+                    _ => None,
                 }
             } else if data.len() >= 13 && data[0] == 0x02 {
                 // Out-of-row CLOB locator
@@ -1118,15 +1251,9 @@ pub fn decode_value(ty: DmValueType, data: &[u8], lob_meta: Option<(i32, i16)>) 
             // - in_row=0x02: out-of-row LOB locator
             if data.len() >= 13 && data[0] == 0x01 {
                 // Inline BLOB data
-                let blob_len = if data.len() >= 13 {
-                    u32::from_le_bytes([data[9], data[10], data[11], data[12]]) as usize
-                } else {
-                    0
-                };
-                if 13 + blob_len <= data.len() {
-                    Some(DmValue::Bytea(data[13..13 + blob_len].to_vec()))
-                } else {
-                    None
+                match lob_in_row_data(data) {
+                    Some(inline_data) => Some(DmValue::Bytea(inline_data.to_vec())),
+                    None => None,
                 }
             } else if data.len() >= 13 && data[0] == 0x02 {
                 // Out-of-row BLOB locator
@@ -1235,18 +1362,27 @@ pub fn decode_value(ty: DmValueType, data: &[u8], lob_meta: Option<(i32, i16)>) 
 mod tests {
     use super::*;
 
+    /// Wire type codes — the authoritative DM table (go-dm zzn.go:64-146),
+    /// verified against DM 8.1.2.128.
     #[test]
     fn test_dmvtype_from_type_code() {
-        assert_eq!(DmValueType::from_type_code(4), Some(DmValueType::INT));
-        assert_eq!(DmValueType::from_type_code(3), Some(DmValueType::VARCHAR));
+        assert_eq!(DmValueType::from_type_code(0), Some(DmValueType::CHAR));
+        assert_eq!(DmValueType::from_type_code(2), Some(DmValueType::VARCHAR));
+        assert_eq!(DmValueType::from_type_code(7), Some(DmValueType::INT));
+        assert_eq!(DmValueType::from_type_code(12), Some(DmValueType::BLOB));
+        assert_eq!(DmValueType::from_type_code(19), Some(DmValueType::CLOB));
+        assert_eq!(DmValueType::from_type_code(4), None);
         assert_eq!(DmValueType::from_type_code(99), None);
     }
 
     #[test]
     fn test_dmvtype_type_code() {
-        assert_eq!(DmValueType::INT.type_code(), 4);
-        assert_eq!(DmValueType::BIGINT.type_code(), 5);
-        assert_eq!(DmValueType::BIT.type_code(), 1);
+        assert_eq!(DmValueType::INT.type_code(), 7);
+        assert_eq!(DmValueType::BIGINT.type_code(), 8);
+        assert_eq!(DmValueType::VARCHAR.type_code(), 2);
+        assert_eq!(DmValueType::BIT.type_code(), 3);
+        assert_eq!(DmValueType::BLOB.type_code(), 12);
+        assert_eq!(DmValueType::CLOB.type_code(), 19);
     }
 
     #[test]
@@ -1309,34 +1445,29 @@ mod tests {
 
     #[test]
     fn test_new_type_codes() {
-        assert_eq!(DmValueType::NUMERIC.type_code(), 20);
-        assert_eq!(DmValueType::BOOLEAN.type_code(), 21);
-        assert_eq!(DmValueType::DATETIME.type_code(), 22);
-        assert_eq!(DmValueType::VARCHAR2.type_code(), 23);
-        assert_eq!(DmValueType::DATETIME2.type_code(), 24);
-        assert_eq!(DmValueType::TIME_TZ.type_code(), 25);
-        assert_eq!(DmValueType::DATETIME_TZ.type_code(), 26);
-        assert_eq!(DmValueType::INTERVAL_YM.type_code(), 27);
-        assert_eq!(DmValueType::INTERVAL_DT.type_code(), 28);
-        assert_eq!(DmValueType::RAW.type_code(), 29);
-        assert_eq!(DmValueType::DATETIME2_TZ.type_code(), 30);
-        assert_eq!(DmValueType::REAL.type_code(), 31);
+        assert_eq!(DmValueType::INTERVAL_YM.type_code(), 20);
+        assert_eq!(DmValueType::INTERVAL_DT.type_code(), 21);
+        assert_eq!(DmValueType::TIME_TZ.type_code(), 22);
+        assert_eq!(DmValueType::DATETIME_TZ.type_code(), 23);
+        assert_eq!(DmValueType::DATETIME2.type_code(), 26);
+        assert_eq!(DmValueType::DATETIME2_TZ.type_code(), 27);
+        assert_eq!(DmValueType::NUMERIC.type_code(), 9);
+        assert_eq!(DmValueType::BOOLEAN.type_code(), 13);
+        assert_eq!(DmValueType::RAW.type_code(), 18);
     }
 
     #[test]
     fn test_new_from_type_code() {
-        assert_eq!(DmValueType::from_type_code(20), Some(DmValueType::NUMERIC));
-        assert_eq!(DmValueType::from_type_code(21), Some(DmValueType::BOOLEAN));
-        assert_eq!(DmValueType::from_type_code(22), Some(DmValueType::DATETIME));
-        assert_eq!(DmValueType::from_type_code(23), Some(DmValueType::VARCHAR2));
-        assert_eq!(DmValueType::from_type_code(24), Some(DmValueType::DATETIME2));
-        assert_eq!(DmValueType::from_type_code(25), Some(DmValueType::TIME_TZ));
-        assert_eq!(DmValueType::from_type_code(26), Some(DmValueType::DATETIME_TZ));
-        assert_eq!(DmValueType::from_type_code(27), Some(DmValueType::INTERVAL_YM));
-        assert_eq!(DmValueType::from_type_code(28), Some(DmValueType::INTERVAL_DT));
-        assert_eq!(DmValueType::from_type_code(29), Some(DmValueType::RAW));
-        assert_eq!(DmValueType::from_type_code(30), Some(DmValueType::DATETIME2_TZ));
-        assert_eq!(DmValueType::from_type_code(31), Some(DmValueType::REAL));
+        assert_eq!(DmValueType::from_type_code(20), Some(DmValueType::INTERVAL_YM));
+        assert_eq!(DmValueType::from_type_code(21), Some(DmValueType::INTERVAL_DT));
+        assert_eq!(DmValueType::from_type_code(22), Some(DmValueType::TIME_TZ));
+        assert_eq!(DmValueType::from_type_code(23), Some(DmValueType::DATETIME_TZ));
+        assert_eq!(DmValueType::from_type_code(24), Some(DmValueType::INT));
+        assert_eq!(DmValueType::from_type_code(25), Some(DmValueType::BIGINT));
+        assert_eq!(DmValueType::from_type_code(26), Some(DmValueType::DATETIME2));
+        assert_eq!(DmValueType::from_type_code(27), Some(DmValueType::DATETIME2_TZ));
+        assert_eq!(DmValueType::from_type_code(13), Some(DmValueType::BOOLEAN));
+        assert_eq!(DmValueType::from_type_code(18), Some(DmValueType::VARBINARY));
     }
 
     #[test]
