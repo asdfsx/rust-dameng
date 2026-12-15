@@ -308,3 +308,20 @@ fn clob_roundtrip_in_row_text() {
     assert_eq!(rs.first().unwrap().get_str(0).expect("clob readback"), text);
     let _ = c.execute("DROP TABLE DM_RT_CLOB");
 }
+
+/// go-dm gap #5: server errors carry a machine-readable code and the
+/// server's text (decoded with the session encoding), go-dm DmError style.
+#[test]
+fn server_error_is_structured() {
+    let Some(mut c) = gated() else { return };
+    let err = c.query("SELECT * FROM DM_RT_NO_SUCH_TABLE").expect_err("must fail");
+    assert!(err.is_code(-2106), "{err}");
+    assert_eq!(err.code(), Some(-2106));
+    let text = err.to_string();
+    assert!(text.starts_with("server error -2106: "), "{text}");
+    assert!(text.contains("DM_RT_NO_SUCH_TABLE"), "{text}");
+    match &err {
+        dameng::Error::ServerError(se) => assert_eq!(se.code, -2106),
+        other => panic!("expected ServerError, got {other:?}"),
+    }
+}

@@ -103,9 +103,7 @@ impl<'a> Query<'a> {
     /// Execute the query and fetch the first row only.
     pub async fn fetch_one(self) -> Result<Row> {
         let rs = self.fetch_all().await?;
-        rs.rows.into_iter().next().ok_or(Error::QueryFailed(
-            "no rows returned".to_string(),
-        ))
+        rs.rows.into_iter().next().ok_or(Error::RowNotFound)
     }
 
     /// Execute the query and get a single scalar value from the first row, first column.

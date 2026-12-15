@@ -9,6 +9,6 @@ pub mod frame;
 pub mod message;
 pub mod security;
 
-pub use error::{Error, Result};
+pub use error::{Error, Result, ServerError};
 pub use frame::Frame;
 pub use message::response::{Column, Row, ExecResponse};

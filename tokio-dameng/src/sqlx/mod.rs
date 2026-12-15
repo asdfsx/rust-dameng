@@ -199,7 +199,7 @@ impl<'a> Query<'a> {
     ) -> crate::error::Result<crate::row::ResultSet> {
         let rses = self.fetch_all(client).await?;
         rses.into_iter().next().ok_or_else(|| {
-            crate::error::Error::QueryFailed("no result set returned".to_string())
+            crate::error::Error::Protocol(dameng_protocol::Error::DecodeError("no result set returned".into()))
         })
     }
 
@@ -210,7 +210,7 @@ impl<'a> Query<'a> {
     ) -> crate::error::Result<i32> {
         let rs = self.fetch_one(client).await?;
         let row = rs.rows.first().ok_or_else(|| {
-            crate::error::Error::QueryFailed("no rows returned".to_string())
+            crate::error::Error::RowNotFound
         })?;
         row.get_i32(0).map_err(|e| {
             crate::error::Error::DecodeError(format!("decode i32 failed: {}", e))
@@ -224,7 +224,7 @@ impl<'a> Query<'a> {
     ) -> crate::error::Result<String> {
         let rs = self.fetch_one(client).await?;
         let row = rs.rows.first().ok_or_else(|| {
-            crate::error::Error::QueryFailed("no rows returned".to_string())
+            crate::error::Error::RowNotFound
         })?;
         row.get_string(0).map_err(|e| {
             crate::error::Error::DecodeError(format!("decode string failed: {}", e))
@@ -274,7 +274,7 @@ impl<'a, R: FromRow> QueryAs<'a, R> {
         let rows = self.fetch_all(client).await?;
         rows.into_iter()
             .next()
-            .ok_or_else(|| crate::error::Error::QueryFailed("no rows returned".to_string()))
+            .ok_or_else(|| crate::error::Error::RowNotFound)
     }
 }
 
@@ -308,7 +308,7 @@ impl<'a, S> QueryScalar<'a, S> {
         };
 
         let row = rs.rows.first().ok_or_else(|| {
-            crate::error::Error::QueryFailed("no rows returned".to_string())
+            crate::error::Error::RowNotFound
         })?;
 
         let val_bytes = row.values.first().and_then(|v| v.as_ref());

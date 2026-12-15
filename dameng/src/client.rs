@@ -6,16 +6,14 @@ use std::time::Duration;
 use native_tls::{TlsConnector, TlsStream as NativeTlsStream};
 
 use bytes::{Buf, BufMut, BytesMut};
+use dameng_protocol::error::server_code;
 use dameng_protocol::frame::{Frame, FRAME_HEADER_SIZE};
+use dameng_protocol::ServerError;
 use dameng_protocol::message::*;
 use dameng_protocol::message::isolation::{IsolationLevel, SetIsolationMessage};
 use dameng_protocol::message::bind::BindParam;
 use dameng_types::encoding::{decode_from_server, ServerEncoding};
 
-/// Decode a server error message, trying UTF-8 first, then server encoding.
-fn decode_error_msg(server_encoding: ServerEncoding, bytes: &[u8]) -> String {
-    dameng_protocol::message::response::decode_error_msg(server_encoding, bytes)
-}
 
 use crate::error::{Error, Result};
 use crate::row::ResultSet;
@@ -586,25 +584,7 @@ impl Client {
         // (e.g. -2501 wrong user/password). The error payload carries an
         // i32 length + encoded message, same layout as query errors.
         if frame.response_code < 0 {
-            let msg_len = u32::from_le_bytes([
-                payload.get(12).copied().unwrap_or(0),
-                payload.get(13).copied().unwrap_or(0),
-                payload.get(14).copied().unwrap_or(0),
-                payload.get(15).copied().unwrap_or(0),
-            ]) as usize;
-            let detail = if msg_len > 0 && payload.len() >= 16 + msg_len {
-                let msg = dameng_protocol::message::decode_error_msg(
-                    self.server_encoding,
-                    &payload[16..16 + msg_len],
-                );
-                format!(": {}", msg)
-            } else {
-                String::new()
-            };
-            return Err(Error::AuthFailed(format!(
-                "login failed (server code {}){}",
-                frame.response_code, detail
-            )));
+            return Err(Error::ServerError(self.server_error(&frame, &payload)));
         }
         // DbTimezone: header @40 i16 (minutes) — zq.go:2143 Dm_build_450.
         let db_tz = i16::from_le_bytes([frame.header_area[20], frame.header_area[21]]);
@@ -653,10 +633,7 @@ impl Client {
         self.write_all(&frame.encode())?;
         let (frame, resp_payload) = self.read_message()?;
         if frame.response_code < 0 {
-            return Err(Error::ConnectionFailed(format!(
-                "allocate statement failed: code={}",
-                frame.response_code
-            )));
+            return Err(Error::ServerError(self.server_error(&frame, &resp_payload)));
         }
         let stmt_id = StatementAllocateMessage::parse_response(frame.handle, &resp_payload)
             .map_err(|e| Error::Protocol(e))?;
@@ -671,12 +648,9 @@ impl Client {
         let free = StatementFreeMessage::new(stmt_id);
         let payload = free.encode_payload();
         self.write_all(&build_message(STATEMENT_FREE, stmt_id, &payload))?;
-        let (frame, _) = self.read_message()?;
+        let (frame, resp_payload) = self.read_message()?;
         if frame.response_code < 0 {
-            return Err(Error::ConnectionFailed(format!(
-                "free statement {} failed: code={}",
-                stmt_id, frame.response_code
-            )));
+            return Err(Error::ServerError(self.server_error(&frame, &resp_payload)));
         }
         Ok(())
     }
@@ -693,12 +667,9 @@ impl Client {
         let exec = ExecMessage::new(sql, 0);
         let exec_payload = exec.encode_payload();
         self.write_all(&build_message(EXEC, stmt_id, &exec_payload))?;
-        let (frame, _) = self.read_message()?;
+        let (frame, resp_payload) = self.read_message()?;
         if frame.response_code < 0 {
-            return Err(Error::QueryFailed(format!(
-                "prepare failed: code={}",
-                frame.response_code
-            )));
+            return Err(Error::ServerError(self.server_error(&frame, &resp_payload)));
         }
         Ok(())
     }
@@ -859,8 +830,9 @@ impl Client {
             // boundary the same way).
             match self.fetch_more(rs, before, 65535) {
                 Ok(_) => {}
-                Err(Error::QueryFailed(msg))
-                    if msg.contains("-2002") || msg.contains("-7003") =>
+                Err(Error::ServerError(se))
+                    if se.code == server_code::STATEMENT_NOT_PREPARED
+                        || se.code == server_code::RESULT_SET_END =>
                 {
                     // statement already completed and freed inline
                     break;
@@ -925,11 +897,7 @@ impl Client {
         self.write_all(&build_message(EXEC, stmt_id, &exec.encode_payload()))?;
         let (exec_frame, exec_payload) = self.read_message()?;
         if exec_frame.response_code < 0 {
-            return Err(Error::QueryFailed(format!(
-                "prepare failed: code={} payload={}",
-                exec_frame.response_code,
-                String::from_utf8_lossy(&exec_payload)
-            )));
+            return Err(Error::ServerError(self.server_error(&exec_frame, &exec_payload)));
         }
         let meta = dameng_protocol::message::exec::PrepareMeta::from_frame(
             &exec_frame.header_area,
@@ -975,12 +943,9 @@ impl Client {
                     let lob_msg = LobDataMessage::new(param_idx as i16, chunk.clone());
                     let lob_payload = lob_msg.encode_payload(self.new_lob_flag);
                     self.write_all(&build_message(DM_LOB_DATA_MSG_TYPE, stmt_id, &lob_payload))?;
-                    let (lob_frame, _) = self.read_message()?;
+                    let (lob_frame, lob_payload) = self.read_message()?;
                     if lob_frame.response_code < 0 {
-                        return Err(Error::QueryFailed(format!(
-                            "LOB stream failed for param {}: code={}",
-                            param_idx, lob_frame.response_code
-                        )));
+                        return Err(Error::ServerError(self.server_error(&lob_frame, &lob_payload)));
                     }
                 }
             }
@@ -1038,11 +1003,7 @@ impl Client {
 
             let (frame, payload) = self.read_message()?;
             if frame.response_code < 0 {
-                let msg = String::from_utf8_lossy(&payload);
-                return Err(Error::QueryFailed(format!(
-                    "fetch failed: code={} type={} payload={}",
-                    frame.response_code, frame.msg_type, msg
-                )));
+                return Err(Error::ServerError(self.server_error(&frame, &payload)));
             }
 
             let fetch_resp = FetchResponse::from_wire(
@@ -1084,11 +1045,7 @@ impl Client {
         self.write_all(&frame)?;
         let (frame, payload) = self.read_message()?;
         if frame.response_code < 0 {
-            let msg = decode_error_msg(self.server_encoding, &payload);
-            return Err(Error::QueryFailed(format!(
-                "set isolation failed: code={} type={} payload={}",
-                frame.response_code, frame.msg_type, msg
-            )));
+            return Err(Error::ServerError(self.server_error(&frame, &payload)));
         }
         self.isolation_level = level;
         Ok(())
@@ -1136,6 +1093,12 @@ impl Client {
         Ok(rs.total_row_count)
     }
 
+    /// The error carried by a response frame with a failing `response_code`
+    /// (code + text decoded with the session encoding).
+    fn server_error(&self, frame: &Frame, payload: &[u8]) -> ServerError {
+        ServerError::from_frame(frame.response_code, payload, self.server_encoding)
+    }
+
     /// Internal commit - sends the COMMIT protocol message.
     fn do_commit(&mut self) -> Result<()> {
         let commit = CommitMessage;
@@ -1149,10 +1112,7 @@ impl Client {
             )));
         }
         if frame.response_code < 0 {
-            return Err(Error::ConnectionFailed(format!(
-                "COMMIT failed with resp_code={}",
-                frame.response_code
-            )));
+            return Err(Error::ServerError(self.server_error(&frame, &_payload)));
         }
         Ok(())
     }
@@ -1183,10 +1143,7 @@ impl Client {
                     );
 
                     if frame.response_code < 0 {
-                        return Err(Error::QueryFailed(format!(
-                            "response_code={}",
-                            frame.response_code
-                        )));
+                        return Err(Error::ServerError(self.server_error(&frame, &payload)));
                     }
 
                     // EXEC_RESPONSE(0) or type 160 contains the actual result data
@@ -1233,10 +1190,7 @@ impl Client {
         // Read COMMIT response
         let (frame2, _p2) = self.read_message()?;
         if frame2.response_code < 0 {
-            return Err(Error::ConnectionFailed(format!(
-                "COMMIT failed with resp_code={}",
-                frame2.response_code
-            )));
+            return Err(Error::ServerError(self.server_error(&frame2, &_p2)));
         }
 
         Ok(affected)
@@ -1272,20 +1226,7 @@ impl Client {
 
         // Check for error response (negative response_code)
         if frame.response_code < 0 {
-            let mut error_detail = format!("response_code={}", frame.response_code);
-            if payload.len() >= 16 {
-                let msg_len = u32::from_le_bytes([
-                    payload[12],
-                    payload.get(13).copied().unwrap_or(0),
-                    payload.get(14).copied().unwrap_or(0),
-                    payload.get(15).copied().unwrap_or(0),
-                ]) as usize;
-                if msg_len > 0 && payload.len() >= 16 + msg_len {
-                    let msg = decode_error_msg(self.server_encoding, &payload[16..16 + msg_len]);
-                    error_detail = format!("{}: {}", frame.response_code, msg);
-                }
-            }
-            return Err(Error::QueryFailed(error_detail));
+            return Err(Error::ServerError(self.server_error(&frame, &payload)));
         }
 
         if frame.msg_type == ACK && payload.is_empty() {
@@ -1387,9 +1328,7 @@ impl Client {
             self.try_read_message(std::time::Duration::from_millis(2000))
         {
             if frame.response_code < 0 {
-                return Err(Error::QueryFailed(format!(
-                    "response_code={}", frame.response_code
-                )));
+                return Err(Error::ServerError(self.server_error(&frame, &payload)));
             }
             // If we got an empty ACK, try one more (EXEC_RESPONSE with affected rows in frame header)
             if frame.msg_type == ACK && payload.is_empty() {
@@ -1397,9 +1336,7 @@ impl Client {
                     self.try_read_message(std::time::Duration::from_millis(2000))
                 {
                     if f3.response_code < 0 {
-                        return Err(Error::QueryFailed(format!(
-                            "response_code={}", f3.response_code
-                        )));
+                        return Err(Error::ServerError(self.server_error(&f3, &_p3)));
                     }
                     // Affected rows in frame header offset 14-17
                     affected = f3.affected_rows as u64;
@@ -1557,11 +1494,7 @@ impl Client {
             if code == 111 || code == 100 || code == -111 || code == -100 {
                 return Ok(result_set.total_row_count);
             }
-            let msg = String::from_utf8_lossy(&payload);
-            return Err(Error::QueryFailed(format!(
-                "fetch failed: code={} type={} payload={}",
-                code, frame.msg_type, msg
-            )));
+            return Err(Error::ServerError(self.server_error(&frame, &payload)));
         }
 
         // header_area[0..8] = the end-row echo (i64::MAX), header_area[8..12]
@@ -1620,7 +1553,7 @@ impl Client {
         let rollback = RollbackMessage;
         let payload = rollback.encode_payload();
         self.write_all(&build_message(ROLLBACK, self.handle, &payload))?;
-        let (frame, _) = self.read_message()?;
+        let (frame, resp_payload) = self.read_message()?;
         if frame.msg_type != ACK && frame.msg_type != EXEC_RESPONSE {
             return Err(Error::ConnectionFailed(format!(
                 "expected ACK/EXEC_RESPONSE for ROLLBACK got msg_type={}",
@@ -1628,10 +1561,7 @@ impl Client {
             )));
         }
         if frame.response_code < 0 {
-            return Err(Error::ConnectionFailed(format!(
-                "ROLLBACK failed with resp_code={}",
-                frame.response_code
-            )));
+            return Err(Error::ServerError(self.server_error(&frame, &resp_payload)));
         }
         self.auto_commit = true;
         // ROLLBACK invalidates the server-side statement handle (-2106).
@@ -1836,10 +1766,7 @@ impl Client {
         self.write_all(&build_message(LOB_GETLEN, self.handle, &getlen_payload))?;
         let (getlen_frame, getlen_resp_payload) = self.read_message()?;
         if getlen_frame.response_code < 0 {
-            return Err(Error::QueryFailed(format!(
-                "LOBGETLEN failed: code={} type={}",
-                getlen_frame.response_code, getlen_frame.msg_type
-            )));
+            return Err(Error::ServerError(self.server_error(&getlen_frame, &getlen_resp_payload)));
         }
         let getlen_resp = LobGetLenResponse::from_bytes(&getlen_resp_payload)?;
         let total_len = getlen_resp.length as usize;
@@ -1868,10 +1795,7 @@ impl Client {
             self.write_all(&build_message(LOB_READ, self.handle, &read_payload))?;
             let (read_frame, read_resp_payload) = self.read_message()?;
             if read_frame.response_code < 0 {
-                return Err(Error::QueryFailed(format!(
-                    "LOBREAD failed at pos {}: code={} type={}",
-                    position, read_frame.response_code, read_frame.msg_type
-                )));
+                return Err(Error::ServerError(self.server_error(&read_frame, &read_resp_payload)));
             }
             let read_resp = LobReadResponse::from_bytes(&read_resp_payload)?;
 
