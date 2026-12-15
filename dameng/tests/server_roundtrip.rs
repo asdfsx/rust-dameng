@@ -569,3 +569,86 @@ fn empty_result_set_has_no_rows() {
             let _ = c.execute(&format!("DROP TYPE {t}"));
         }
     }
+
+    /// Procedures used by the stored-procedure tests; created fresh each time.
+    fn create_procedures(c: &mut dameng::Client) {
+        c.execute("CREATE OR REPLACE PROCEDURE DM_RT_SP_TWO AS BEGIN SELECT 1 AS A FROM DUAL UNION ALL SELECT 11 FROM DUAL; SELECT 2 AS B FROM DUAL; END;").expect("create two");
+        c.execute("CREATE OR REPLACE PROCEDURE DM_RT_SP_CUR(P OUT CURSOR, N IN INT) AS BEGIN OPEN P FOR SELECT LEVEL AS ID, 'name' || LEVEL AS NAME FROM DUAL CONNECT BY LEVEL <= N ORDER BY LEVEL; END;").expect("create cur");
+        c.execute("CREATE OR REPLACE PROCEDURE DM_RT_SP_MULTI(A OUT CURSOR, N IN INT, B OUT CURSOR) AS BEGIN OPEN A FOR SELECT LEVEL AS X FROM DUAL CONNECT BY LEVEL <= N; OPEN B FOR SELECT 'b' AS Y, N AS Z FROM DUAL; END;").expect("create multi");
+        c.execute("CREATE OR REPLACE PROCEDURE DM_RT_SP_PLAIN(N IN INT, TOTAL OUT INT) AS BEGIN SELECT COUNT(*) INTO TOTAL FROM DUAL CONNECT BY LEVEL <= N; END;").expect("create plain");
+    }
+
+    fn drop_procedures(c: &mut dameng::Client) {
+        for p in ["DM_RT_SP_TWO", "DM_RT_SP_CUR", "DM_RT_SP_MULTI", "DM_RT_SP_PLAIN"] {
+            let _ = c.execute(&format!("DROP PROCEDURE {p}"));
+        }
+    }
+
+    fn texts(rs: &dameng::ResultSet) -> Vec<Vec<String>> {
+        rs.rows
+            .iter()
+            .map(|r| (0..rs.columns.len()).map(|i| r.get_str(i).unwrap_or_default()).collect())
+            .collect()
+    }
+
+    /// Multiple result sets: a procedure body with two SELECTs answers with
+    /// the first result set and the code -7036 ("more follow"); each
+    /// `next_result_set` fetches the next one, and the last call reports the
+    /// end. Before, the CALL failed with "server error -7036".
+    #[test]
+    fn procedure_with_multiple_result_sets() {
+        let Some(mut c) = gated() else { return };
+        create_procedures(&mut c);
+
+        let mut rs = c.query("CALL DM_RT_SP_TWO()").expect("call");
+        assert_eq!(rs.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["A"]);
+        assert_eq!(texts(&rs), [["1"], ["11"]]);
+        assert!(rs.more_results, "-7036 must surface as more_results");
+        assert!(c.next_result_set(&mut rs).expect("next"), "second result set");
+        assert_eq!(rs.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["B"]);
+        assert_eq!(texts(&rs), [["2"]]);
+        assert!(!c.next_result_set(&mut rs).expect("end"), "no third result set");
+        assert!(!rs.more_results);
+        // The statement was released: plain queries keep working.
+        let rs = c.query("SELECT 1 FROM DUAL").expect("follow-up");
+        assert_eq!(rs.rows.len(), 1);
+
+        // Abandoning pending result sets is fine: the next statement
+        // releases the old one.
+        let rs = c.query("CALL DM_RT_SP_TWO()").expect("call again");
+        assert!(rs.more_results);
+        drop(rs);
+        let rs = c.query("SELECT 2 FROM DUAL").expect("follow-up");
+        assert_eq!(texts(&rs), [["2"]]);
+
+        drop_procedures(&mut c);
+    }
+
+    /// Cursor OUT parameters (go-dm gap #7 batch 3): the cursor's result set
+    /// is the CALL's answer; several cursors come back in parameter order,
+    /// large cursors are paged, and a procedure without cursors yields none.
+    #[test]
+    fn cursor_out_parameters() {
+        let Some(mut c) = gated() else { return };
+        create_procedures(&mut c);
+
+        let sets = c.call("CALL DM_RT_SP_CUR(?, ?)", &[&None::<i32>, &300i32]).expect("call");
+        assert_eq!(sets.len(), 1);
+        let rs = &sets[0];
+        assert_eq!(rs.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["ID", "NAME"]);
+        assert_eq!(rs.rows.len(), 300, "rows beyond the first batch are fetched");
+        assert_eq!(texts(rs)[0], ["1", "name1"]);
+        assert_eq!(texts(rs)[299], ["300", "name300"]);
+
+        let sets = c.call("CALL DM_RT_SP_MULTI(?, ?, ?)", &[&None::<i32>, &3i32, &None::<i32>]).expect("call multi");
+        assert_eq!(sets.len(), 2, "one result set per cursor parameter");
+        assert_eq!(texts(&sets[0]), [["1"], ["2"], ["3"]]);
+        assert_eq!(texts(&sets[1]), [["b", "3"]]);
+
+        let sets = c.call("CALL DM_RT_SP_PLAIN(?, ?)", &[&7i32, &None::<i32>]).expect("call plain");
+        assert!(sets.is_empty(), "no cursor parameters, no result sets");
+
+        let rs = c.query("SELECT 1 FROM DUAL").expect("follow-up");
+        assert_eq!(rs.rows.len(), 1);
+        drop_procedures(&mut c);
+    }

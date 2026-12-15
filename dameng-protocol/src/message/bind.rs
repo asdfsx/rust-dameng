@@ -280,6 +280,16 @@ impl BindExec2Message {
             return buf;
         }
         for param in &self.params {
+            if param.type_code == crate::message::response::code::CURSOR
+                && param.direction != ParameterDirection::Output
+            {
+                // Cursor INOUT parameter: no length prefix — 4 reserved bytes
+                // followed by the i32 id of the statement the server puts the
+                // cursor into (go-dm u.go:1196-1200). An OUT cursor carries
+                // no value at all.
+                buf.put_slice(param.value.as_deref().unwrap_or(&[0u8; 8]));
+                continue;
+            }
             if param.direction == ParameterDirection::Output {
                 continue;
             }
@@ -340,7 +350,7 @@ impl BindExec2Message {
         let max_rows = if self.max_rows <= 0 { i64::MAX } else { self.max_rows };
         frame[o..o + 8].copy_from_slice(&max_rows.to_le_bytes());
         o += 8; // 48
-        frame[o] = 0; // bdta off (this client parses default row format)
+        frame[o] = 0; // bdta off (this client parses the default row format)
         o += 1; // 49
         frame[o] = 0; // continueBatchOnError
         o += 1; // 50

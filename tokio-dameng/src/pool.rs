@@ -169,6 +169,30 @@ impl PooledConnection {
         pooled_op!(self, self.conn().read_lob(locator).await)
     }
 
+    /// Call a stored procedure; cursor OUT parameters come back as result
+    /// sets in parameter order (see [`Client::call`]).
+    pub async fn call(
+        &mut self,
+        sql: &str,
+        params: &[&dyn dameng_types::ToDmValue],
+    ) -> Result<Vec<crate::row::ResultSet>> {
+        pooled_op!(self, self.conn().call(sql, params).await)
+    }
+
+    /// Advance to the next result set (see [`Client::next_result_set`]).
+    pub async fn next_result_set(&mut self, rs: &mut crate::row::ResultSet) -> Result<bool> {
+        pooled_op!(self, self.conn().next_result_set(rs).await)
+    }
+
+    /// Fetch and decode an out-of-row composite value (ARRAY / CLASS / RECORD).
+    pub async fn read_composite(
+        &mut self,
+        locator: &dameng_types::LobLocator,
+        desc: &dameng_types::TypeDescriptor,
+    ) -> Result<dameng_types::DmValue> {
+        pooled_op!(self, self.conn().read_composite(locator, desc).await)
+    }
+
     /// Read output parameters from a stored procedure call.
     pub fn read_output_params(
         &self,

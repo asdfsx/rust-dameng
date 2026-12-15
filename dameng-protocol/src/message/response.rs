@@ -83,6 +83,7 @@ pub mod code {
     pub const DATETIME2: i32 = 26;
     pub const DATETIME2_TZ: i32 = 27;
     pub const NULL: i32 = 28;
+    pub const CURSOR: i32 = 120;
 }
 
 /// retSqlType values that carry a result set (zq.go:1290-1302).
@@ -937,6 +938,48 @@ impl ExecResponse {
         }
 
         let mut cur = 0usize;
+        // OUT-parameter values come FIRST in the payload (go-dm zq.go:1314,
+        // dm_build_643): sequential cells mapped to the statement's
+        // OUT/INOUT slots in order. A CALL whose cursor OUT parameter is
+        // answered directly (the server reports the parameter as OUT) carries
+        // the cursor's result set right after them.
+        let mut out_params: Vec<Option<Vec<u8>>> = Vec::new();
+        if info.out_params_count > 0 {
+            for _ in 0..info.out_params_count {
+                if cur + 2 > payload.len() {
+                    out_params.push(None);
+                    continue;
+                }
+                let len = u16::from_le_bytes([payload[cur], payload[cur + 1]]);
+                cur += 2;
+                match len {
+                    NULL_MARKER => out_params.push(None),
+                    OFFROW_MARKER => {
+                        if cur + 4 > payload.len() {
+                            out_params.push(None);
+                            continue;
+                        }
+                        let dlen =
+                            u32::from_le_bytes(payload[cur..cur + 4].try_into().unwrap()) as usize;
+                        cur += 4;
+                        if cur + dlen > payload.len() {
+                            out_params.push(None);
+                            continue;
+                        }
+                        out_params.push(Some(payload[cur..cur + dlen].to_vec()));
+                        cur += dlen;
+                    }
+                    n => {
+                        if cur + n as usize > payload.len() {
+                            out_params.push(None);
+                            continue;
+                        }
+                        out_params.push(Some(payload[cur..cur + n as usize].to_vec()));
+                        cur += n as usize;
+                    }
+                }
+            }
+        }
         let mut columns: Vec<Column> = Vec::with_capacity(info.col_count as usize);
         for _ in 0..info.col_count {
             let col = parse_column(payload, &mut cur, server_encoding)?;
@@ -976,46 +1019,6 @@ impl ExecResponse {
                 }
                 last_insert_id = i64::from_le_bytes(payload[pc..pc + 8].try_into().unwrap());
                 pc += 8;
-            }
-        }
-
-        // OUT-parameter values (dm_build_303): sequential cells mapped to the
-        // statement's OUT/INOUT slots in order.
-        let mut out_params: Vec<Option<Vec<u8>>> = Vec::new();
-        if info.out_params_count > 0 {
-            for _ in 0..info.out_params_count {
-                if cur + 2 > payload.len() {
-                    out_params.push(None);
-                    continue;
-                }
-                let len = u16::from_le_bytes([payload[cur], payload[cur + 1]]);
-                cur += 2;
-                match len {
-                    NULL_MARKER => out_params.push(None),
-                    OFFROW_MARKER => {
-                        if cur + 4 > payload.len() {
-                            out_params.push(None);
-                            continue;
-                        }
-                        let dlen =
-                            u32::from_le_bytes(payload[cur..cur + 4].try_into().unwrap()) as usize;
-                        cur += 4;
-                        if cur + dlen > payload.len() {
-                            out_params.push(None);
-                            continue;
-                        }
-                        out_params.push(Some(payload[cur..cur + dlen].to_vec()));
-                        cur += dlen;
-                    }
-                    n => {
-                        if cur + n as usize > payload.len() {
-                            out_params.push(None);
-                            continue;
-                        }
-                        out_params.push(Some(payload[cur..cur + n as usize].to_vec()));
-                        cur += n as usize;
-                    }
-                }
             }
         }
 

@@ -23,6 +23,9 @@ pub struct ResultSet {
     pub total_row_count: u64,
     /// Auto-increment/identity value from the most recent INSERT.
     pub last_insert_id: i64,
+    /// The statement has further result sets: advance with
+    /// `Client::next_result_set`.
+    pub more_results: bool,
 }
 
 /// A single row with column metadata, produced by iterating a `ResultSet`.
@@ -620,6 +623,7 @@ impl ResultSet {
             cursor_id: 0,
             total_row_count: 0,
             last_insert_id: 0,
+            more_results: false,
         }
     }
 
@@ -636,6 +640,7 @@ impl ResultSet {
             cursor_id,
             total_row_count,
             last_insert_id: 0,
+            more_results: false,
         }
     }
 

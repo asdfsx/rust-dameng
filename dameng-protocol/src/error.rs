@@ -120,6 +120,9 @@ pub mod server_code {
     pub const STATEMENT_NOT_PREPARED: i32 = -2002;
     /// Result set exhausted (-7003): FETCH past the last row.
     pub const RESULT_SET_END: i32 = -7003;
+    /// More result sets follow on this statement (go-dm EC_RN_EXCEED_ROWSET_SIZE,
+    /// which it deliberately does not treat as an error, zq.go:725).
+    pub const MORE_RESULTS: i32 = -7036;
 }
 
 /// Errors that can occur when parsing or building Dameng protocol messages.

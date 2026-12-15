@@ -19,7 +19,7 @@
 | 4 | 每次借用都跑 `SELECT 1 FROM DUAL` 健康探测 | `Pool::get`，每次借用 2 个往返 | database/sql：不在借用时探测；通信错误返回 `ErrBadConn` 由池丢弃连接并在新连接上重试 | **已修复** |
 | 5 | 错误码非结构化 | 查询错误塞进 `QueryFailed(String)`，边界逻辑用 `msg.contains("-2002")` 字符串匹配；`ServerError(i32, String)` 变体闲置 | `DmError{ErrCode, ErrText}`，`Error %d: %s` | **已修复** |
 | 6 | BDTA 行集格式不支持 | `from_wire` 直接返回 Err | 需客户端登录时请求 `isBdtaRS`（默认 false）服务器才发 | **非当前缺口**：本驱动从不请求，该分支不可达；仅在开启 BDTA 做性能优化时才需要 |
-| 7 | 类型覆盖窄 | 无 INTERVAL、ARRAY/CLASS/CURSOR、多结果集（TIME_TZ/DATETIME_TZ 原本已支持） | 全覆盖（`zzn.go:346-433`、`u.go:807-981`） | **第一批已修复**（INTERVAL、`get_bool`、`get_time`）；**第二批已修复**（ARRAY/VARRAY/嵌套表、CLASS/RECORD，含嵌套、空集合、NULL 字段、行外大值）；第三批 CURSOR 输出参数/多结果集、复合类型**参数绑定**待做 |
+| 7 | 类型覆盖窄 | 无 INTERVAL、ARRAY/CLASS/CURSOR、多结果集（TIME_TZ/DATETIME_TZ 原本已支持） | 全覆盖（`zzn.go:346-433`、`u.go:807-981`） | **第一批已修复**（INTERVAL、`get_bool`、`get_time`）；**第二批已修复**（ARRAY/VARRAY/嵌套表、CLASS/RECORD，含嵌套、空集合、NULL 字段、行外大值）；**第三批已修复**（多结果集、CURSOR 输出参数）；复合类型**参数绑定**与 #8 一起做 |
 | 8 | LOB 能力 | 仅 `read_lob` 一次读全；无分块流式、无 lobMode、无写/截断 | `lobMode 1/2`、`DmBlob` Read/Write/Truncate | 待讨论 |
 | 9 | 结果集全量物化 | `query()` 内部 fetch 到底；`fetch_more` 公开但无流式 Rows API | `Rows.Next` 按需分批取 | 待讨论 |
 
@@ -100,15 +100,27 @@
 - `Column.type_desc` 承载描述符；`FetchResponse::from_wire` 优先按帧头列数确定性解析，再按自适应回退；`Row::get_str` / `Row::get` 自动解码行内值（`DmValue::Array` / `DmValue::Struct`）；行外大值返回 `LobLocator`，用 `Client::read_composite(locator, &desc)` 一步读取并解码。
 - 未覆盖：复合类型作为**参数绑定**（go-dm `DmArray`/`DmStruct` 入参）、SARRAY 的独立布局（按 go-dm 移植但本服务器无样本可验证）。
 
+### #7 第三批：多结果集 / CURSOR 输出参数
+
+- **-7036 不是错误**：行取完后的 FETCH 返回 `-7036`（body=0）表示“行结束，可询问是否有下一个结果集”；原先被当成服务器错误，`CALL` 多结果集过程直接失败。现在记为 `ResultSet::more_results`。
+- **消息 44（FETCH_RESULT_SET，go-dm `Dm_build_122`）**：帧头 `@20` 写 i16 结果集编号，对一个语句取第 n 个结果集；应答是普通结果帧（列 + 首批行）。“没有了”的应答是 `type=0 code=111` 加一段提示文本。`Client::next_result_set(&mut rs) -> bool` 逐个推进；未消费完的结果集在下一条语句执行前自动释放（缓存的预编译语句除外，其下一次 EXEC 自然取代）。
+- **CURSOR 输出参数**（`Client::call(sql, &params)`，游标位置传 `None`）：按服务器在 prepare 元数据里报告的方向处理——
+  - `OUT`（本服务器 8.1.2.128 的行为）：不带值绑定，游标的结果集**直接作为 CALL 的应答**返回，格式 `[OUT 参数值][列描述符][首批行]`（帧头 `@32` = OUT 参数个数）。这修正了 `ExecResponse::from_wire` 里 OUT 参数值的解析位置（在列之前，而非之后）；多个游标按参数顺序经 `more_results` 依次取回；行数超过首批的继续 FETCH。
+  - `INOUT`（go-dm 抓包所见行为，本服务器未出现，未能实测）：为游标参数单独分配语句，绑定值为 `4 保留字节 + i32 语句号`（无长度前缀），CALL 后对该语句发消息 44（编号 1）取游标。
+  - 服务器拒绝不匹配的绑定并直接断连（服务器日志 `cmd 13 validate error!`）——错误组合（OUT 带值、INOUT 不带值、INOUT 带值）均已实测排除。
+- 自动提交的 COMMIT 推迟到所有游标取完之后（提前提交会关闭待取的结果集）。
+- 连接池补上 `call` / `next_result_set` / `read_composite` 委托（`read_composite` 在第二批提交说明中声称已加，实际遗漏）。
+- 测试：`procedure_with_multiple_result_sets`、`cursor_out_parameters`（单游标 300 行跨批、双游标、无游标过程），两个 crate 各一份。
+
 ### #3 连接池接受 ConnectOptions
 
 `Pool::new(opts: ConnectOptions, config)`，所有连接经 `Client::connect_with(&opts)` 创建；重置路径恢复 `opts.auto_commit`。全部调用方已迁移（示例 2 处、测试 1 处、池单测）。
 
 回归测试：`tokio-dameng/tests/async_residual.rs::pool_honours_connect_options`（`auto_commit(false)` 的池连接 INSERT 不提交，另一会话看不到）。
 
-## 验证记录（2026-12-15，#18 与 #7 第二批完成后）
+## 验证记录（2026-12-15，#7 第三批完成后）
 
-- `cargo test --workspace`：dameng 31 ✓ / tokio 18 ✓ / dameng-protocol 126+9 ✓ / dameng-types 33 ✓（+4 个 #16 陈旧断言）。
-- `DM_TEST=1 cargo test -p tokio-dameng --test async_residual`：16/16 ✓。
-- `DM_TEST=1 cargo test -p dameng --test server_roundtrip`：18/18 ✓。
+- `cargo test --workspace`：dameng 31 ✓ / tokio 20 ✓ / dameng-protocol 126+9 ✓ / dameng-types 33 ✓（+4 个 #16 陈旧断言）。
+- `DM_TEST=1 cargo test -p tokio-dameng --test async_residual`：18/18 ✓。
+- `DM_TEST=1 cargo test -p dameng --test server_roundtrip`：20/20 ✓。
 - `stress_test` 示例（池并发 4 组）通过；`data_types`、`crud` 示例通过；`async_query` 示例失败为 #18。

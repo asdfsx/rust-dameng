@@ -263,6 +263,10 @@ pub struct Client {
     pub last_insert_id: i64,
     /// OUT-parameter raw values from the most recent CALL (header @32).
     pub(crate) last_out_params: Vec<Option<Vec<u8>>>,
+    /// Statement with result sets not yet consumed (`ResultSet::more_results`).
+    pub(crate) multi_stmt: Option<u32>,
+    /// The last response frame announced further result sets (-7036).
+    pub(crate) more_results_pending: bool,
     /// Database timezone offset in minutes (LOGIN_RESPONSE header @40).
     pub db_timezone: i16,
     /// Negotiated protocol version (STARTUP_RESPONSE @48) — 8.1.2.x = 6.
@@ -348,6 +352,8 @@ impl Client {
             last_insert_id: 0,
             db_timezone: 0,
             last_out_params: Vec::new(),
+            multi_stmt: None,
+            more_results_pending: false,
             server_msg_version: 0,
             server_crc_mode: 0,
             compress_mode: dameng_protocol::compress::CompressMode::Off,
@@ -782,6 +788,7 @@ impl Client {
         if params.is_empty() && has_result_set {
             return self.query_direct(sql);
         }
+        self.abandon_multi_results()?;
 
         let (stmt_id, meta) = self.acquire_prepared(sql)?;
 
@@ -808,6 +815,10 @@ impl Client {
             // (the initial response only carries the first ~100 rows).
             rs.cursor_id = stmt_id as i16;
             self.fetch_all_batches(&mut rs)?;
+            rs.more_results = self.more_results_pending;
+            if rs.more_results {
+                self.multi_stmt = Some(stmt_id);
+            }
         }
 
         if self.auto_commit && !has_result_set {
@@ -1064,6 +1075,7 @@ impl Client {
             return Err(Error::NotConnected);
         }
 
+        self.abandon_multi_results()?;
         // Direct execution (OPE, session handle) — no statement allocated,
         // nothing prepared or cached. go-dm's non-prepared Exec takes this
         // path too; preparing every plain statement cost three extra round
@@ -1213,6 +1225,7 @@ impl Client {
     /// from the PREPARE response (parameterized statements); the BIND_EXEC2
     /// data frame then carries rows only (no descriptors, col_count = 0).
     fn read_exec_response(&mut self, has_result_set: bool, known_columns: &[Column]) -> Result<ResultSet> {
+        self.more_results_pending = false;
         // Skip intermediate frames: cmd=0 state notices and short ACK
         // notices (≤30B) — the result frame (187, length > 30) carries
         // [column descriptors][first row batch] (dm-pure client.rs:592-607
@@ -1224,7 +1237,7 @@ impl Client {
         // instead of being skipped as a notice below (waiting for another
         // frame would hang until the read timeout).
         if has_result_set && !known_columns.is_empty() {
-            if frame.response_code < 0 {
+            if self.note_result_code(&frame) {
                 return Err(Error::ServerError(self.server_error(&frame, &payload)));
             }
             let fr = FetchResponse::from_wire(
@@ -1246,7 +1259,7 @@ impl Client {
         }
 
         // Check for error response (negative response_code)
-        if frame.response_code < 0 {
+        if self.note_result_code(&frame) {
             return Err(Error::ServerError(self.server_error(&frame, &payload)));
         }
 
@@ -1425,6 +1438,7 @@ impl Client {
     /// loop. BIND_EXEC2 result sets are not FETCH-addressable on DM8
     /// 8.1.2.x, so parameter-less SELECTs must take this path.
     fn query_direct(&mut self, sql: &str) -> Result<ResultSet> {
+        self.abandon_multi_results()?;
         let stmt_id = self.allocate_statement()?;
         let mut opts = [0u8; 44];
         opts[0] = if self.auto_commit { 1 } else { 0 }; // autoCommit
@@ -1442,10 +1456,17 @@ impl Client {
         // keep FETCHing until the server returns an empty batch.
         rs.cursor_id = stmt_id as i16;
         self.fetch_all_batches(&mut rs)?;
-        // Free the statement (dm-pure sends cmd=4 after every query —
-        // without it the per-session statement table exhausts and later
-        // allocations/FETCHes fail with -2002 "unprepared").
-        self.free_statement(stmt_id)?;
+        rs.more_results = self.more_results_pending;
+        if rs.more_results {
+            // Further result sets are pending: keep the statement until
+            // `next_result_set` drains it or the next statement abandons it.
+            self.multi_stmt = Some(stmt_id);
+        } else {
+            // Free the statement (dm-pure sends cmd=4 after every query —
+            // without it the per-session statement table exhausts and later
+            // allocations/FETCHes fail with -2002 "unprepared").
+            self.free_statement(stmt_id)?;
+        }
         Ok(rs)
     }
 
@@ -1493,7 +1514,9 @@ impl Client {
         // Boundary: fetching exactly at the end returns a "no more data"
         // style code — that means everything is already here, not an error
         // (dm-pure tolerates retcodes 111/100 the same way).
-        if frame.response_code != 0 {
+        // -7036 is the same "no more rows" boundary, plus "further result
+        // sets follow".
+        if self.note_result_code(&frame) {
             let code = frame.response_code;
             if code == 111 || code == 100 || code == -111 || code == -100 {
                 return Ok(result_set.total_row_count);
@@ -1522,6 +1545,202 @@ impl Client {
         }
 
         Ok(result_set.total_row_count)
+    }
+
+    /// Call a stored procedure. Cursor OUT parameters — detected from the
+    /// server's parameter metadata — come back as fully fetched result sets
+    /// in parameter order, followed by any further result sets of the
+    /// statement. Pass `None` for cursor parameter positions.
+    pub fn call(&mut self, sql: &str, params: &[&dyn dameng_types::ToDmValue]) -> Result<Vec<ResultSet>> {
+        if !matches!(self.state, State::Ready) {
+            return Err(Error::NotConnected);
+        }
+        self.abandon_multi_results()?;
+        let bind_params: Vec<BindParam> = params.iter().map(|p| to_bind_param(*p)).collect();
+        let (stmt_id, meta) = self.acquire_prepared(sql)?;
+        let mut params = Self::merge_server_params(bind_params, &meta);
+
+        // Cursor parameters, per the direction the server reports for them
+        // (go-dm u.go:757-760, u.go:968-978, u.go:1286-1293):
+        // - OUT: bound without a value; the cursor's result set is the
+        //   CALL's own answer.
+        // - INOUT: bound with a statement of its own (4 reserved bytes + its
+        //   i32 id); the cursor is then opened as result set 1 of that
+        //   statement with message 44.
+        let mut cursor_stmts = Vec::new();
+        for (i, p) in params.iter_mut().enumerate() {
+            if p.type_code != dameng_protocol::message::response::code::CURSOR {
+                continue;
+            }
+            match meta.params.get(i).map(|sp| sp.io_type) {
+                Some(1) => {
+                    p.direction = dameng_protocol::message::ParameterDirection::Output;
+                    p.value = None;
+                }
+                Some(2) => {
+                    let cursor_stmt = self.allocate_statement()?;
+                    p.direction = dameng_protocol::message::ParameterDirection::InputOutput;
+                    let mut value = vec![0u8; 4];
+                    value.extend_from_slice(&cursor_stmt.to_le_bytes());
+                    p.value = Some(value);
+                    cursor_stmts.push(cursor_stmt);
+                }
+                _ => {
+                    return Err(Error::DecodeError(
+                        "cursor parameters must be OUT or INOUT".to_string(),
+                    ));
+                }
+            }
+        }
+        self.stream_lob_params(stmt_id, &params)?;
+        let bind_params = self.clear_off_row_placeholders(&params);
+        let bind_exec2 = BindExec2Message::new(self.auto_commit, false, bind_params);
+        self.write_all(&bind_exec2.encode_frame(stmt_id))?;
+
+        // The CALL's answer: OUT parameter values first, then — when a cursor
+        // was answered directly — the cursor's columns and first row batch.
+        self.more_results_pending = false;
+        let (frame, payload) = self.read_message()?;
+        if self.note_result_code(&frame) {
+            return Err(Error::ServerError(self.server_error(&frame, &payload)));
+        }
+        let resp = ExecResponse::from_wire(&frame.header_area, &payload, self.server_encoding)?;
+        self.last_out_params = resp.out_params.clone();
+
+        let mut out = Vec::new();
+        if resp.col_count > 0 {
+            let total = if resp.row_count > 0 { resp.row_count as u64 } else { resp.rows.len() as u64 };
+            let mut rs = ResultSet::with_data(resp.columns, resp.rows, stmt_id as i16, total);
+            self.fetch_all_batches(&mut rs)?;
+            out.push(rs);
+        }
+        for cursor_stmt in cursor_stmts {
+            if let Some(mut rs) = self.open_result_set(cursor_stmt, 1)? {
+                rs.cursor_id = cursor_stmt as i16;
+                self.fetch_all_batches(&mut rs)?;
+                out.push(rs);
+            }
+            let _ = self.free_statement(cursor_stmt);
+        }
+        // Further result sets of the statement (more cursors).
+        if self.more_results_pending {
+            self.multi_stmt = Some(stmt_id);
+            let mut next = ResultSet::new();
+            while self.next_result_set(&mut next)? {
+                out.push(std::mem::replace(&mut next, ResultSet::new()));
+            }
+        }
+        // Commit only once every cursor has been drained: an explicit COMMIT
+        // closes the statement's pending result sets.
+        if self.auto_commit {
+            self.do_commit()?;
+        }
+        Ok(out)
+    }
+
+    /// Advance to the next result set of a statement that reported
+    /// [`ResultSet::more_results`], replacing `rs` with it. `Ok(false)` means
+    /// there are no more; the statement is then released.
+    pub fn next_result_set(&mut self, rs: &mut ResultSet) -> Result<bool> {
+        if !matches!(self.state, State::Ready) {
+            return Err(Error::NotConnected);
+        }
+        let Some(stmt_id) = self.multi_stmt.take() else {
+            rs.more_results = false;
+            return Ok(false);
+        };
+        let cached = self.stmt_is_cached(stmt_id);
+        match self.open_result_set(stmt_id, 0)? {
+            Some(mut next) => {
+                next.cursor_id = stmt_id as i16;
+                self.fetch_all_batches(&mut next)?;
+                next.more_results = self.more_results_pending;
+                let more = next.more_results;
+                *rs = next;
+                if more {
+                    self.multi_stmt = Some(stmt_id);
+                } else if !cached {
+                    let _ = self.free_statement(stmt_id);
+                }
+                Ok(true)
+            }
+            None => {
+                if !cached {
+                    let _ = self.free_statement(stmt_id);
+                }
+                rs.more_results = false;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Record a `-7036` "more result sets follow" answer (go-dm does not
+    /// treat it as an error either) and tell whether the frame failed.
+    fn note_result_code(&mut self, frame: &Frame) -> bool {
+        if frame.response_code == server_code::MORE_RESULTS {
+            self.more_results_pending = true;
+            return false;
+        }
+        frame.response_code < 0
+    }
+
+    fn stmt_is_cached(&self, stmt_id: u32) -> bool {
+        self.pstmt_cache.values().any(|(id, _)| *id == stmt_id)
+    }
+
+    /// Release a statement whose further result sets were never consumed.
+    /// A cached prepared statement is left alone: its next EXEC supersedes
+    /// the pending result sets.
+    fn abandon_multi_results(&mut self) -> Result<()> {
+        if let Some(id) = self.multi_stmt.take() {
+            if !self.stmt_is_cached(id) {
+                let _ = self.free_statement(id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Fetch result set `id` of statement `stmt_id` (message 44, go-dm
+    /// Dm_build_122): the answer is an ordinary result frame carrying the
+    /// columns and the first row batch. `None` when there is no such result
+    /// set.
+    fn open_result_set(&mut self, stmt_id: u32, id: i16) -> Result<Option<ResultSet>> {
+        let mut frame = Frame::new(FETCH_RESULT_SET, stmt_id, 0);
+        frame.header_area[0..2].copy_from_slice(&id.to_le_bytes());
+        self.write_all(&frame.encode_with_payload(&[]))?;
+        self.more_results_pending = false;
+        let mut seen = 0u32;
+        loop {
+            let (frame, payload) = self.read_message()?;
+            if self.note_result_code(&frame) {
+                return Err(Error::ServerError(self.server_error(&frame, &payload)));
+            }
+            // "Nothing (more) to fetch": an EXEC_RESPONSE carrying the end
+            // code 111 and a notice text.
+            if matches!(frame.response_code, 111 | 100 | -111 | -100) || payload.is_empty() {
+                return Ok(None);
+            }
+            if payload.len() <= 30 {
+                seen += 1;
+                if seen > 16 {
+                    return Err(Error::ConnectionFailed(
+                        "runaway FETCH_RESULT_SET notices".to_string(),
+                    ));
+                }
+                continue;
+            }
+            let fr = FetchResponse::from_wire(&frame.header_area, &payload, &[], self.server_encoding)
+                .map_err(Error::Protocol)?;
+            if fr.columns.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(ResultSet::with_data(
+                fr.columns,
+                fr.rows,
+                stmt_id as i16,
+                fr.total_row_count.max(0) as u64,
+            )));
+        }
     }
 
     /// Send a READY keepalive and read the ACK.
