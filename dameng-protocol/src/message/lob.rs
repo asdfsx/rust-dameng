@@ -295,12 +295,13 @@ impl LobGetLenMessage {
         buf.put_i32_le(self.locator.page_no());
 
         if new_lob_flag {
+            // tab/col/rowid but NO extended tail — the JDBC driver's 31-byte
+            // LOBGETLEN. The 39-byte variant (with the ex tail) takes a
+            // different server branch (4-byte answer) that does not register
+            // the LOB for a subsequent in-place write.
             buf.put_i32_le(self.locator.tab_id);
             buf.put_i16_le(self.locator.col_id);
             buf.put_i64_le(self.locator.row_id());
-            buf.put_i16_le(self.locator.ex_group_id());
-            buf.put_i16_le(self.locator.ex_file_id());
-            buf.put_i32_le(self.locator.ex_page_no());
         }
 
         buf
@@ -343,20 +344,23 @@ impl LobGetLenResponse {
 #[derive(Debug, Clone)]
 pub struct LobTruncateMessage {
     locator: LobLocator,
-    length: u32,
-    new_lob_flag: bool,
+    length: i64,
+    /// Long-LOB variant: `length` is `i64`, no extended tail; short variant:
+    /// `i32` + extended tail (go-dm dm_build_476 with NewLobFlag).
+    long: bool,
 }
 
 impl LobTruncateMessage {
-    /// Truncate the LOB of `locator` to `length`.
-    pub fn new(locator: LobLocator, length: u32, new_lob_flag: bool) -> Self {
-        Self { locator, length, new_lob_flag }
+    /// Truncate the LOB of `locator` to `length` (bytes for a BLOB,
+    /// characters for a CLOB).
+    pub fn new(locator: LobLocator, length: i64, long: bool) -> Self {
+        Self { locator, length, long }
     }
 
     /// Encode the payload.
     pub fn encode_payload(&self) -> BytesMut {
         let l = &self.locator;
-        let mut buf = BytesMut::with_capacity(35);
+        let mut buf = BytesMut::with_capacity(47);
         buf.put_u8(l.lob_flag());
         buf.put_i64_le(l.blob_id());
         buf.put_i16_le(l.group_id());
@@ -365,8 +369,12 @@ impl LobTruncateMessage {
         buf.put_i32_le(l.tab_id);
         buf.put_i16_le(l.col_id);
         buf.put_i64_le(l.row_id());
-        buf.put_u32_le(self.length);
-        if self.new_lob_flag {
+        if self.long {
+            buf.put_i64_le(self.length);
+        } else {
+            buf.put_i32_le(self.length as i32);
+        }
+        if !self.long {
             buf.put_i16_le(l.ex_group_id());
             buf.put_i16_le(l.ex_file_id());
             buf.put_i32_le(l.ex_page_no());
@@ -375,52 +383,65 @@ impl LobTruncateMessage {
     }
 }
 
-/// Response from a LOBTRUNCATE request: `i32` affected count, then the LOB's
-/// new `i64` blob id (go-dm zq.go:1992-2001).
+/// Response from a LOBTRUNCATE request: the new `i64` length followed by the
+/// LOB's `i64` blob id (16 bytes; JDBC `aa.S()` long-LOB variant, verified
+/// against a live frame capture).
 #[derive(Debug, Clone)]
 pub struct LobTruncateResponse {
+    pub new_length: i64,
     pub blob_id: i64,
 }
 
 impl LobTruncateResponse {
     /// Parse the response payload.
     pub fn from_bytes(data: &[u8]) -> crate::error::Result<Self> {
-        let bytes = data.get(4..12).ok_or(crate::error::Error::Incomplete)?;
-        Ok(Self { blob_id: i64::from_le_bytes(bytes.try_into().unwrap()) })
+        let d = data.get(..16).ok_or(crate::error::Error::Incomplete)?;
+        Ok(Self {
+            new_length: i64::from_le_bytes(d[0..8].try_into().unwrap()),
+            blob_id: i64::from_le_bytes(d[8..16].try_into().unwrap()),
+        })
     }
 }
 
 /// LOBSETDATA request message (msg_type=30).
 ///
 /// Writes one chunk of a LOB in place. A multi-chunk write flags its first
-/// chunk with 0x01 and its last with 0x02 (go-dm zq.go:2603-2665).
+/// chunk with 0x01 and its last with 0x02.
+///
+/// Layout verified byte-for-byte against the official JDBC driver's live
+/// frames (DmJdbcDriver8, frame-proxy capture): the long-LOB variant is
+/// always on — `totalOffset` and `position` are `i64` and there is no
+/// extended tail.
 ///
 /// Payload:
 /// `lobFlag u8`, `flags u8`, `blobId i64`, `groupId i16`, `fileId i16`,
-/// `pageNo i32`, `curFileId i16`, `curPageNo i32`, `totalOffset i32`,
-/// `tabId i32`, `colId i16`, `rowId i64`, `position i32`, `length i32`,
-/// `length` bytes, then for the extended LOB format `exGroupId i16`,
-/// `exFileId i16`, `exPageNo i32`.
+/// `pageNo i32`, `curFileId i16`, `curPageNo i32`, `totalOffset i64`,
+/// `tabId i32`, `colId i16`, `rowId i64`, `position i64`, `length i32`,
+/// `length` bytes.
 #[derive(Debug, Clone)]
 pub struct LobSetDataMessage {
     locator: LobLocator,
     first: bool,
     last: bool,
-    position: i32,
+    position: i64,
     data: Vec<u8>,
-    new_lob_flag: bool,
+    /// Long-LOB variant: `totalOffset` and `position` are `i64` and there is
+    /// no extended tail (JDBC `longLobFlag`, byte-verified against live JDBC
+    /// frames). Short variant: both are `i32` followed by the extended tail
+    /// `exGroupId i16`, `exFileId i16`, `exPageNo i32` (go-dm dm_build_909).
+    long: bool,
 }
 
 impl LobSetDataMessage {
     /// Write `data` at `position` (0-based; characters for a CLOB).
-    pub fn new(locator: LobLocator, position: i32, data: &[u8], first: bool, last: bool, new_lob_flag: bool) -> Self {
-        Self { locator, first, last, position, data: data.to_vec(), new_lob_flag }
+    pub fn new(locator: LobLocator, position: i64, data: &[u8], first: bool, last: bool, long: bool) -> Self {
+        Self { locator, first, last, position, data: data.to_vec(), long }
     }
 
     /// Encode the payload.
     pub fn encode_payload(&self) -> BytesMut {
         let l = &self.locator;
-        let mut buf = BytesMut::with_capacity(37 + self.data.len());
+        let mut buf = BytesMut::with_capacity(66 + self.data.len());
         buf.put_u8(l.lob_flag());
         buf.put_u8(u8::from(self.first) | (u8::from(self.last) << 1));
         buf.put_i64_le(l.blob_id());
@@ -429,14 +450,22 @@ impl LobSetDataMessage {
         buf.put_i32_le(l.page_no());
         buf.put_i16_le(l.cur_file_id);
         buf.put_i32_le(l.cur_page_no);
-        buf.put_i32_le(l.total_offset);
-        buf.put_i32_le(l.tab_id);
-        buf.put_i16_le(l.col_id);
-        buf.put_i64_le(l.row_id());
-        buf.put_i32_le(self.position);
+        if self.long {
+            buf.put_i64_le(i64::from(l.total_offset));
+            buf.put_i32_le(l.tab_id);
+            buf.put_i16_le(l.col_id);
+            buf.put_i64_le(l.row_id());
+            buf.put_i64_le(self.position);
+        } else {
+            buf.put_i32_le(l.total_offset);
+            buf.put_i32_le(l.tab_id);
+            buf.put_i16_le(l.col_id);
+            buf.put_i64_le(l.row_id());
+            buf.put_i32_le(self.position as i32);
+        }
         buf.put_i32_le(self.data.len() as i32);
         buf.put_slice(&self.data);
-        if self.new_lob_flag {
+        if !self.long {
             buf.put_i16_le(l.ex_group_id());
             buf.put_i16_le(l.ex_file_id());
             buf.put_i32_le(l.ex_page_no());
@@ -445,34 +474,39 @@ impl LobSetDataMessage {
     }
 }
 
-/// Response from a LOBSETDATA request (go-dm zq.go:2666-2682): `i32` written
-/// (characters for a CLOB), the LOB's new `i64` blob id and location, and
-/// the cursor state for the next chunk.
+/// Response from a LOBSETDATA request: `i32` written (characters for a
+/// CLOB), then the LOB's refreshed descriptor and cursor state (34 bytes;
+/// verified against live JDBC frames — the trailing `-1`s mean "cursor
+/// reset").
 #[derive(Debug, Clone)]
 pub struct LobSetDataResponse {
     pub written: i32,
     pub blob_id: i64,
+    pub group_id: i16,
     pub file_id: i16,
     pub page_no: i32,
     pub cur_file_id: i16,
     pub cur_page_no: i32,
+    pub cur_offset: i32,
     pub total_offset: i32,
 }
 
 impl LobSetDataResponse {
-    /// Parse the 28-byte response payload.
+    /// Parse the 34-byte response payload.
     pub fn from_bytes(data: &[u8]) -> crate::error::Result<Self> {
-        let d = data.get(..28).ok_or(crate::error::Error::Incomplete)?;
+        let d = data.get(..34).ok_or(crate::error::Error::Incomplete)?;
         let i16_at = |o: usize| i16::from_le_bytes([d[o], d[o + 1]]);
         let i32_at = |o: usize| i32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]);
         Ok(Self {
             written: i32_at(0),
             blob_id: i64::from_le_bytes(d[4..12].try_into().unwrap()),
-            file_id: i16_at(12),
-            page_no: i32_at(14),
-            cur_file_id: i16_at(18),
-            cur_page_no: i32_at(20),
-            total_offset: i32_at(24),
+            group_id: i16_at(12),
+            file_id: i16_at(14),
+            page_no: i32_at(16),
+            cur_file_id: i16_at(20),
+            cur_page_no: i32_at(22),
+            cur_offset: i32_at(26),
+            total_offset: i32_at(30),
         })
     }
 }
@@ -607,46 +641,50 @@ mod tests {
     #[test]
     fn test_lob_truncate_encode() {
         let loc = make_test_locator();
-        // lobFlag(1) + blobId(8) + groupId(2) + fileId(2) + pageNo(4) + tabId(4)
-        // + colId(2) + rowId(8) + length(4) = 35, + extended section (8)
-        let payload = LobTruncateMessage::new(loc.clone(), 0x1122_3344, true).encode_payload();
-        assert_eq!(payload.len(), 43);
+        // long: lobFlag(1)+blobId(8)+groupId(2)+fileId(2)+pageNo(4)+tabId(4)
+        // +colId(2)+rowId(8)+length(8) = 39, no ext tail
+        let payload = LobTruncateMessage::new(loc.clone(), 0x1122_3344_5566_7788, true).encode_payload();
+        assert_eq!(payload.len(), 39);
         assert_eq!(payload[0], 1); // CLOB
-        assert_eq!(&payload[31..35], &0x1122_3344u32.to_le_bytes());
-        assert_eq!(LobTruncateMessage::new(loc, 7, false).encode_payload().len(), 35);
-        let resp = LobTruncateResponse::from_bytes(&[5, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0]).unwrap();
-        assert_eq!(resp.blob_id, 9);
-        assert!(LobTruncateResponse::from_bytes(&[0; 8]).is_err());
+        assert_eq!(&payload[31..39], &0x1122_3344_5566_7788i64.to_le_bytes());
+        // short: ...+length(4)+ext tail(8) = 43
+        assert_eq!(LobTruncateMessage::new(loc, 7, false).encode_payload().len(), 43);
+        let resp = LobTruncateResponse::from_bytes(&[7, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        assert_eq!((resp.new_length, resp.blob_id), (7, 9));
+        assert!(LobTruncateResponse::from_bytes(&[0; 12]).is_err());
     }
 
     #[test]
     fn test_lob_setdata_encode() {
         let loc = make_test_locator();
         // lobFlag(1) + flags(1) + blobId(8) + groupId(2) + fileId(2) + pageNo(4)
-        // + curFileId(2) + curPageNo(4) + totalOffset(4) + tabId(4) + colId(2)
-        // + rowId(8) + position(4) + length(4) = 50, + data 4 + extended (8)
+        // + curFileId(2) + curPageNo(4) + totalOffset(8) + tabId(4) + colId(2)
+        // + rowId(8) + position(8) + length(4) = 58, + data 4 (long-LOB
+        // variant, no ext tail)
         let payload = LobSetDataMessage::new(loc.clone(), 3, &[0xaa, 0xbb, 0xcc, 0xdd], true, false, true).encode_payload();
         assert_eq!(payload.len(), 62);
         assert_eq!(payload[0], 1); // CLOB
         assert_eq!(payload[1], 0x01); // first chunk, not last
-        assert_eq!(&payload[42..46], &3i32.to_le_bytes()); // position
-        assert_eq!(&payload[46..50], &4i32.to_le_bytes()); // length
-        assert_eq!(&payload[50..54], &[0xaa, 0xbb, 0xcc, 0xdd]);
+        assert_eq!(&payload[46..54], &3i64.to_le_bytes()); // position
+        assert_eq!(&payload[54..58], &4i32.to_le_bytes()); // length
+        assert_eq!(&payload[58..62], &[0xaa, 0xbb, 0xcc, 0xdd]);
         let last = LobSetDataMessage::new(loc, 0, &[], false, true, false).encode_payload();
         assert_eq!(last[1], 0x02);
-        assert_eq!(last.len(), 50);
+        assert_eq!(last.len(), 58);
 
         let mut resp = Vec::new();
         resp.extend_from_slice(&12i32.to_le_bytes()); // written
-        resp.extend_from_slice(&77i64.to_le_bytes());
-        resp.extend_from_slice(&3i16.to_le_bytes());
-        resp.extend_from_slice(&4i32.to_le_bytes());
-        resp.extend_from_slice(&5i16.to_le_bytes());
-        resp.extend_from_slice(&6i32.to_le_bytes());
-        resp.extend_from_slice(&120i32.to_le_bytes());
+        resp.extend_from_slice(&77i64.to_le_bytes()); // blob_id
+        resp.extend_from_slice(&2i16.to_le_bytes()); // group_id
+        resp.extend_from_slice(&3i16.to_le_bytes()); // file_id
+        resp.extend_from_slice(&4i32.to_le_bytes()); // page_no
+        resp.extend_from_slice(&5i16.to_le_bytes()); // cur_file_id
+        resp.extend_from_slice(&6i32.to_le_bytes()); // cur_page_no
+        resp.extend_from_slice(&7i32.to_le_bytes()); // cur_offset
+        resp.extend_from_slice(&120i32.to_le_bytes()); // total_offset
         let resp = LobSetDataResponse::from_bytes(&resp).unwrap();
-        assert_eq!((resp.written, resp.blob_id, resp.file_id, resp.page_no), (12, 77, 3, 4));
-        assert_eq!((resp.cur_file_id, resp.cur_page_no, resp.total_offset), (5, 6, 120));
+        assert_eq!((resp.written, resp.blob_id, resp.group_id, resp.file_id, resp.page_no), (12, 77, 2, 3, 4));
+        assert_eq!((resp.cur_file_id, resp.cur_page_no, resp.cur_offset, resp.total_offset), (5, 6, 7, 120));
         assert!(LobSetDataResponse::from_bytes(&[0; 12]).is_err());
     }
 
@@ -659,10 +697,11 @@ mod tests {
         let loc = make_test_locator();
         let getlen_msg = LobGetLenMessage::new(loc);
         let payload = getlen_msg.encode_payload(true);
-        // lobFlag(1) + blobId(8) + groupId(2) + fileId(2) + pageNo(4) + tabId(4) + colId(2) + rowId(8) = 31
-        // + exGroupId(2) + exFileId(2) + exPageNo(4) = 8
-        // Total = 39
-        assert_eq!(payload.len(), 39);
+        // JDBC 31-byte layout: lobFlag(1) + blobId(8) + groupId(2) + fileId(2)
+        // + pageNo(4) + tabId(4) + colId(2) + rowId(8) — no extended tail
+        // (the 39-byte ex-tail variant takes a different server branch that
+        // does not register the LOB for a subsequent in-place write).
+        assert_eq!(payload.len(), 31);
     }
 
     #[test]

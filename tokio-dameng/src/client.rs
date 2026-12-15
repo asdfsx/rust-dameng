@@ -3,7 +3,7 @@
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::BytesMut;
 use bytes::Buf;
 use dameng_protocol::error::server_code;
 use dameng_protocol::frame::{Frame, FRAME_HEADER_SIZE};
@@ -439,6 +439,14 @@ pub struct Client {
     /// official default). Falls back to plaintext when the server does not
     /// answer the DH exchange.
     pub(crate) login_encrypt: bool,
+    /// Opt-in gate for in-place LOB writes (write_lob/truncate_lob). The
+    /// frames are JDBC-verified but the server misapplies them from a Rust
+    /// session (LOB emptied / row deleted), so the safe default is refusal.
+    pub(crate) lob_inplace_write: bool,
+    /// Long-LOB addressing (LOB_SETDATA/LOBTRUNCATE field widths). Selected
+    /// by the login negotiation; the JDBC driver always declares it (see
+    /// `longLobFlag`), go-dm's default sessions use the short variant.
+    pub(crate) long_lob: bool,
     /// Prepared-statement cache: SQL → allocated statement id
     /// (official-driver pstmtPool model, go-dm m.go:105-112, u.go:538-616).
     pub(crate) pstmt_cache:
@@ -482,6 +490,8 @@ impl Client {
             ssl_path: None,
             ssl_pwd: None,
             login_encrypt: false,
+            long_lob: true,
+            lob_inplace_write: false,
             pstmt_cache: std::collections::HashMap::new(),
             pstmt_order: std::collections::VecDeque::new(),
         }
@@ -643,6 +653,8 @@ impl Client {
         client.ssl_path = opts.ssl_path.clone();
         client.ssl_pwd = opts.ssl_pwd.clone();
         client.login_encrypt = opts.login_encrypt;
+        client.long_lob = true; // JDBC long-LOB addressing (frames verified against DmJdbcDriver8)
+        client.lob_inplace_write = opts.lob_inplace_write;
 
         if opts.ssl {
             client.connect_ssl(&opts.username, &opts.password).await?;
@@ -1291,7 +1303,10 @@ impl Client {
         opts[1] = 1; // direct execute (non-parameterized)
         opts[3] = 1;
         opts[7..15].copy_from_slice(&i64::MAX.to_le_bytes()); // maxRows
-        opts[18] = 1; // isBdtaRS (non-parameterized only)
+        opts[18] = 0; // isBdtaRS: off — go-dm only enables it when the login
+                      // response advertises it, JDBC never sends it, and with
+                      // it on the server rejects LOB_SETDATA on fetched
+                      // locators with -2201
         let mut body = sql.as_bytes().to_vec();
         body.push(0);
         let mut frame = Frame::new(EXEC, stmt_id, body.len() as i32);
@@ -2209,23 +2224,30 @@ impl Client {
     /// The write belongs to the connection's current transaction: commit
     /// afterwards, and read the locator in that same transaction.
     ///
-    /// Only out-of-row LOBs can be written this way. go-dm never sends a
-    /// write for an in-row LOB (it edits its local copy, which the server
-    /// never sees), and DM 8.1.2.128 acknowledges but does not apply an
-    /// in-place write for one — so an in-row locator is refused here.
+    /// Frame layout verified byte-for-byte against live captures of the
+    /// official JDBC driver — the only wire reference for in-place writes
+    /// (go-dm's LOB write edits its driver-local copy and never reaches the
+    /// server). In-row locators are written with the same frames; the server
+    /// migrates the value as needed.
     pub async fn write_lob(
         &mut self,
         locator: &mut dameng_types::LobLocator,
         offset: u64,
         data: impl AsRef<[u8]>,
     ) -> Result<u64> {
+        // SAFETY GATE: the LOBSETDATA/LOBTRUNCATE frames match the official
+        // JDBC driver byte-for-byte (live-capture verified) and the server
+        // accepts them, but from a Rust session it does not apply them — the
+        // target LOB ends up emptied and the row can disappear (verified on
+        // DM 8.1.2.128, 2026-12-15). Until the remaining session-negotiation
+        // delta is identified, refuse unless explicitly enabled.
+        if !self.lob_inplace_write {
+            return Err(Error::DecodeError(
+                "in-place LOB write is disabled: the server acknowledges but misapplies it from a Rust session (LOB emptied, row deleted). Read the value and UPDATE the column with a streamed parameter, or enable ConnectOptions::lob_inplace_write to experiment".to_string(),
+            ));
+        }
         let data = data.as_ref();
         wire_op!(self, async {
-            if locator.is_in_row() {
-                return Err(Error::DecodeError(
-                    "write_lob: in-row LOBs cannot be written in place; read the value and UPDATE the column".to_string(),
-                ));
-            }
             let bytes = if locator.is_clob {
                 let text = std::str::from_utf8(data)
                     .map_err(|_| Error::DecodeError("CLOB data must be UTF-8".to_string()))?;
@@ -2233,8 +2255,12 @@ impl Client {
             } else {
                 data.to_vec()
             };
-            let mut position = i32::try_from(offset)
-                .map_err(|_| Error::DecodeError("LOB offset out of range".to_string()))?;
+            // Short-variant frame position is 0-based (go-dm dm_build_217
+            // sends pos-1); long-variant is 1-based (JDBC setBytes(2) sends 2).
+            let base = if self.long_lob { 1 } else { 0 };
+            let mut position = i64::try_from(offset)
+                .map_err(|_| Error::DecodeError("LOB offset out of range".to_string()))?
+                + base;
             let mut cursor = locator.clone();
             cursor.init_cursor();
             let mut written = 0u64;
@@ -2247,7 +2273,7 @@ impl Client {
                     &bytes[at..end],
                     at == 0,
                     end == bytes.len(),
-                    self.new_lob_flag,
+                    self.long_lob,
                 );
                 self.write_all(&build_message(LOB_SETDATA, self.handle, &msg.encode_payload())).await?;
                 let (frame, payload) = self.read_message().await?;
@@ -2256,7 +2282,7 @@ impl Client {
                 }
                 let resp = LobSetDataResponse::from_bytes(&payload)?;
                 written += resp.written.max(0) as u64;
-                position += resp.written.max(0);
+                position += i64::from(resp.written.max(0));
                 // a written LOB lives out-of-row from now on
                 cursor.relocate(resp.blob_id, resp.file_id, resp.page_no, resp.cur_file_id, resp.cur_page_no, resp.total_offset);
                 if end == bytes.len() {
@@ -2277,10 +2303,17 @@ impl Client {
         locator: &mut dameng_types::LobLocator,
         len: u64,
     ) -> Result<()> {
+        // SAFETY GATE: see write_lob — the server misapplies in-place LOB
+        // writes from a Rust session.
+        if !self.lob_inplace_write {
+            return Err(Error::DecodeError(
+                "in-place LOB truncate is disabled: the server acknowledges but misapplies it from a Rust session. Use UPDATE with a streamed parameter, or enable ConnectOptions::lob_inplace_write to experiment".to_string(),
+            ));
+        }
         wire_op!(self, async {
-            let len = u32::try_from(len)
+            let len = i64::try_from(len)
                 .map_err(|_| Error::DecodeError("LOB length out of range".to_string()))?;
-            let msg = LobTruncateMessage::new(locator.clone(), len, self.new_lob_flag);
+            let msg = LobTruncateMessage::new(locator.clone(), len, self.long_lob);
             self.write_all(&build_message(LOB_TRUNCATE, self.handle, &msg.encode_payload())).await?;
             let (frame, payload) = self.read_message().await?;
             if frame.response_code < 0 {

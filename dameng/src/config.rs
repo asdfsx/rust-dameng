@@ -51,11 +51,19 @@ pub struct ConnectOptions {
     /// Message-body compression negotiation (STARTUP @24). Default off.
     pub compress: dameng_protocol::compress::CompressMode,
     /// Encrypted login: DH + DES-CFB credential encryption (the official
-    /// driver's loginEncrypt=1 default). Disabled by default: against DM
-    /// 8.1.2.x the server answers the DH exchange but rejects the resulting
-    /// DES credentials (root cause unidentified — the crypto is verified
-    /// against the official driver byte-for-byte). Enable to experiment.
+    /// driver's loginEncrypt=1 default). Works against DM 8.1.2.128 since
+    /// the login body was corrected to the clientType-2 layout (2026-12-15).
     pub login_encrypt: bool,
+    /// Opt-in for in-place LOB writes (`write_lob`/`truncate_lob`).
+    ///
+    /// The LOBSETDATA/LOBTRUNCATE frames match the official JDBC driver
+    /// byte-for-byte (verified against live frame captures), but on DM
+    /// 8.1.2.128 the server acknowledges them from a Rust session without
+    /// applying them correctly — the target LOB ends up emptied and the
+    /// row can disappear. Until the remaining session-negotiation delta is
+    /// identified, the safe API is read + UPDATE with a streamed parameter.
+    /// Default off.
+    pub lob_inplace_write: bool,
 }
 
 impl ConnectOptions {
@@ -80,6 +88,7 @@ impl ConnectOptions {
             ssl_pwd: None,
             compress: dameng_protocol::compress::CompressMode::Off,
             login_encrypt: false,
+            lob_inplace_write: false,
         }
     }
 

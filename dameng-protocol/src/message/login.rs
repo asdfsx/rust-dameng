@@ -69,7 +69,11 @@ impl LoginMessage {
             buf.put_u8(self.password.as_bytes()[i] ^ key_byte);
         }
 
-        // Separator (4 bytes of zeros)
+        // Separator (4 bytes of zeros) — required by this login layout; a
+        // clientType-2/JDBC-style body (credentials, OS user, OS name, host,
+        // client-info TLV, no separator) logs in but REGRESSES reads:
+        // streamed-LOB binds return empty values and composite decoding
+        // breaks (verified live 2026-12-15).
         buf.put_bytes(0, 4);
 
         // OS name (i32 length + plaintext bytes)
@@ -126,8 +130,7 @@ impl LoginMessage {
         let mut out = frame[..FRAME_HEADER_SIZE].to_vec();
         out[6..10].copy_from_slice(&(payload.len() as i32).to_le_bytes());
         // Official encrypted-login header (wire capture, go-dm 8.1.5.88):
-        // @20 clientType = 5 (newClientType, response @46 byte == 1),
-        // @24 iso = -1 (server default), @28 locale = 0,
+        // @20 clientType = 5, @24 iso = -1, @28 locale = 0,
         // @40 rwSeparate = 0, @41 NewLobFlag = 1, @42 osAuthType = 0.
         out[20..24].copy_from_slice(&5i32.to_le_bytes());
         out[24..28].copy_from_slice(&(-1i32).to_le_bytes());
@@ -172,7 +175,11 @@ impl LoginMessage {
         // degraded server-side: DML hits -6506 read-only-transaction errors
         // and BIND_EXEC2 result sets reject FETCH with -2002 ("SQL statement
         // not prepared"). The official drivers (go-dm, dm-pure, and our own
-        // DES-login capture) all declare clientType 5.
+        // DES-login capture) all declare clientType 5. clientType 2 (the
+        // JDBC declaration) was probed (2026-12-15): the server then accepts
+        // LOB_SETDATA frames but misapplies them (LOB emptied / row deleted)
+        // AND streamed-LOB reads regress to empty — 5 remains the only safe
+        // declaration, so in-place LOB writes stay gated off (see write_lob).
         frame[20..24].copy_from_slice(&5i32.to_le_bytes());
         // Offset 24: isolation level = -1 (server default). The official
         // drivers do NOT pin an isolation level here (dm-pure login opts
@@ -193,7 +200,6 @@ impl LoginMessage {
         frame[40] = 0;
         frame[41] = 1;
         frame[42] = 0;
-
         // XOR checksum over bytes 0-18 at offset 19
         let mut cs: u8 = 0;
         for i in 0..19 {
@@ -205,6 +211,8 @@ impl LoginMessage {
         frame
     }
 }
+
+
 
 /// Server->Client LOGIN_RESPONSE message (type 163).
 ///
@@ -366,7 +374,8 @@ mod tests {
     fn test_login_encode_payload_no_challenge() {
         let login = LoginMessage::new("SYSDBA", "SYSDBA", "localhost");
         let payload = login.encode_payload(&[]);
-        // un_len(4) + "SYSDBA"(6) + pw_len(4) + "SYSDBA"(6) + sep(4) + os_len(4) + os + host_len(4) + host(9) + null(1)
+        // body: un_len(4) + "SYSDBA"(6) + pw_len(4) + "SYSDBA"(6) + sep(4)
+        // + os_len(4) + os + host_len(4) + host(9) + null(1)
         let expected = 4 + 6 + 4 + 6 + 4 + 4 + login.os_name.len() + 4 + 9 + 1;
         assert_eq!(payload.len(), expected);
         // Username should be plaintext without challenge
@@ -414,7 +423,7 @@ mod tests {
 
     #[test]
     fn test_login_payload_matches_capture() {
-        // From capture: un_len=6, encrypted_un, pw_len=6, encrypted_pw, sep=4, os_len=8, os, host_len, host, null
+        // From capture: un_len=6, encrypted_un, pw_len=6, encrypted_pw, sep=4, os_len, os, host_len, host, null
         let challenge = [0xBBu8; 48];
         let login = LoginMessage::new("SYSDBA", "SYSDBA", "localhost");
         let payload = login.encode_payload(&challenge);

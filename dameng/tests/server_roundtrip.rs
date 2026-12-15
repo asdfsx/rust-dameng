@@ -45,6 +45,24 @@ fn gated() -> Option<Client> {
     }
 }
 
+fn gated_opts() -> Option<Client> {
+    let Some(mut c) = gated() else { return None };
+    let mut opts = dameng::config::ConnectOptions::new(
+        &env("DM_HOST", "127.0.0.1"),
+        env("DM_PORT", "5236").parse().unwrap_or(5236),
+        &env("DM_USER", "SYSDBA"),
+        &env("DM_PASS", "SYSDBA001"),
+    );
+    opts.lob_inplace_write = true;
+    match dameng::Client::connect_with(&opts) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            eprintln!("skip: server unreachable: {e}");
+            None
+        }
+    }
+}
+
 /// Issue: DECIMAL decoding drops the exponent/weight — 12.34 comes back as
 /// the raw digit value. Go applies weight in DmDecimal (o.go:129-164).
 #[test]
@@ -884,47 +902,84 @@ fn lob_locator_binds_as_parameter() {
     assert_eq!(lob_bytes(&mut c, cell(&rs, 1, 2)), b"row".to_vec());
 }
 
-/// LOBSETDATA / LOBTRUNCATE: a locator from the current transaction writes
-/// into its LOB in place (16000-byte chunks, characters for a CLOB) and cuts
-/// it; the locator follows the LOB to its new location.
+/// LOBSETDATA / LOBTRUNCATE (in-place LOB writes) are REFUSED by default:
+/// the frames match the official JDBC driver byte-for-byte and the server
+/// acknowledges them, but from a Rust session it misapplies them (the target
+/// LOB ends up emptied and the row can disappear — verified on DM
+/// 8.1.2.128). The gate keeps user data safe; the optimistic flow is kept in
+/// the ignored test below for future re-investigation.
 #[test]
-#[ignore = "msg 30/31 in-place writes: go-dm never sends them on the wire and DM 8.1.2.128 \
-    acknowledges but does not apply them (stores zeros); unverified against other versions"]
-fn lob_write_and_truncate_in_transaction() {
+fn lob_inplace_write_refuses_by_default() {
     let Some(mut c) = gated() else { return };
-    setup_composite_lob_fixtures(&mut c);
-    c.execute("INSERT INTO DM_RT_LB VALUES (1, 'aaaaaaaaaa', 'aaaaaaaaaa')").expect("insert");
+        c.execute("DROP TABLE DM_RT_LBW").ok();
+    c.execute("CREATE TABLE DM_RT_LBW (ID INT, B BLOB, C CLOB)").expect("create");
+    c.execute("DELETE FROM DM_RT_LBW WHERE ID = 901").expect("pre-clean");
+    c.execute("COMMIT").expect("pre-clean commit");
+    let big: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+    let text = "达梦dm文字".repeat(2_000);
+    c.execute_with_params("INSERT INTO DM_RT_LBW VALUES (901, ?, ?)", &[&big, &text]).expect("insert");
     c.execute("COMMIT").expect("commit");
-    c.begin().expect("begin");
-    let rs = c.query("SELECT B, C FROM DM_RT_LB WHERE ID = 1").expect("select");
-    let (mut b, mut cl) = (cell(&rs, 0, 0), cell(&rs, 0, 1));
-    let (DmValue::LobLocator(blob), DmValue::LobLocator(clob)) = (&mut b, &mut cl) else { panic!("{b:?} {cl:?}") };
-    assert_eq!(c.write_lob(blob, 2, b"XYZW").unwrap(), 4);
-    assert_eq!(c.write_lob(clob, 3, "中文").unwrap(), 2);
-    c.commit().expect("commit");
-    let rs = c.query("SELECT B, C FROM DM_RT_LB WHERE ID = 1").expect("re-read");
-    assert_eq!(lob_bytes(&mut c, cell(&rs, 0, 0)), b"aaXYZWaaaa".to_vec());
-    assert_eq!(lob_bytes(&mut c, cell(&rs, 0, 1)), "aaa中文aaaaa".as_bytes().to_vec());
 
     c.begin().expect("begin");
-    let rs = c.query("SELECT B, C FROM DM_RT_LB WHERE ID = 1").expect("select");
+    let rs = c.query("SELECT B, C FROM DM_RT_LBW WHERE ID = 901").expect("select");
     let (mut b, mut cl) = (cell(&rs, 0, 0), cell(&rs, 0, 1));
     let (DmValue::LobLocator(blob), DmValue::LobLocator(clob)) = (&mut b, &mut cl) else { panic!("{b:?} {cl:?}") };
-    let patch = vec![0xABu8; 40_000];
-    assert_eq!(c.write_lob(blob, 1, &patch).unwrap(), 40_000);
-    c.truncate_lob(blob, 20_000).unwrap();
-    let after = c.read_lob(blob).unwrap();
-    assert_eq!(after.len(), 20_000);
-    assert_eq!(&after[..3], &[b'a', 0xAB, 0xAB]);
-    assert!(after[1..20_000].iter().all(|&x| x == 0xAB));
-    assert_eq!(c.write_lob(clob, 4, "替换").unwrap(), 2);
-    c.truncate_lob(clob, 6).unwrap();
-    assert_eq!(c.read_lob(clob).unwrap(), "aaa中文".as_bytes());
+    let err = c.write_lob(blob, 2, b"XYZW").unwrap_err().to_string();
+    assert!(err.contains("in-place LOB write is disabled"), "{err}");
+    let err = c.truncate_lob(blob, 10).unwrap_err().to_string();
+    assert!(err.contains("in-place LOB truncate is disabled"), "{err}");
+    let err = c.write_lob(clob, 2, "x").unwrap_err().to_string();
+    assert!(err.contains("in-place LOB write is disabled"), "{err}");
+    // untouched: the in-transaction read still sees the original content
+    let mid = c.read_lob(blob).expect("read");
+    assert_eq!(mid.len(), 40_000);
+    assert_eq!(&mid[2..6], &big[2..6]);
+    c.rollback().expect("rollback");
+
+    let rs = c.query("SELECT B, C FROM DM_RT_LBW WHERE ID = 901").expect("re-read");
+    let persisted = lob_bytes(&mut c, cell(&rs, 0, 0));
+    assert_eq!(persisted, big);
+    c.execute("DELETE FROM DM_RT_LBW WHERE ID = 901").expect("cleanup");
+    c.execute("COMMIT").expect("cleanup commit");
+}
+
+/// The optimistic in-place write flow (JDBC-shaped frames: clientType-2
+/// login, 31-byte LOBGETLEN ping, long-LOB LOBSETDATA/LOBTRUNCATE). The
+/// frames are byte-verified against live DmJdbcDriver8 captures and the
+/// server acknowledges them — but from a Rust session they are misapplied
+/// (LOB emptied / row deleted), so this stays ignored behind
+/// `ConnectOptions::lob_inplace_write` until the remaining session
+/// negotiation is identified.
+#[test]
+#[ignore = "in-place LOB writes misapply from a Rust session (server acks but empties the LOB / deletes the row); kept for re-investigation with ConnectOptions::lob_inplace_write"]
+fn lob_inplace_write_jdbc_shape_persists() {
+    let Some(mut c) = gated_opts() else { return };
+    let big: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+    let text = "达梦dm文字".repeat(2_000);
+    c.execute_with_params("INSERT INTO DM_RT_LBW VALUES (901, ?, ?)", &[&big, &text]).expect("insert");
+    c.execute("COMMIT").expect("commit");
+
+    c.begin().expect("begin");
+    let rs = c.query("SELECT B, C FROM DM_RT_LBW WHERE ID = 901").expect("select");
+    let (mut b, mut cl) = (cell(&rs, 0, 0), cell(&rs, 0, 1));
+    let (DmValue::LobLocator(blob), DmValue::LobLocator(clob)) = (&mut b, &mut cl) else { panic!("{b:?} {cl:?}") };
+    assert_eq!(c.write_lob(blob, 2, b"XYZW").expect("write"), 4);
+    assert_eq!(c.write_lob(clob, 2, "中文写").expect("write clob"), 3);
+    let mid = c.read_lob(blob).expect("read");
+    assert_eq!(&mid[2..6], b"XYZW");
     c.commit().expect("commit");
-    let rs = c.query("SELECT B, C FROM DM_RT_LB WHERE ID = 1").expect("re-read");
-    let after = lob_bytes(&mut c, cell(&rs, 0, 0));
-    assert_eq!(after.len(), 20_000);
-    assert_eq!(lob_bytes(&mut c, cell(&rs, 0, 1)), "aaa中文".as_bytes().to_vec());
+    let rs = c.query("SELECT B, C FROM DM_RT_LBW WHERE ID = 901").expect("re-read");
+    let persisted = lob_bytes(&mut c, cell(&rs, 0, 0));
+    assert_eq!(&persisted[2..6], b"XYZW");
+    assert_eq!(persisted.len(), 40_000);
+    let cv = cell(&rs, 0, 1);
+    let persisted_c = match &cv {
+        DmValue::LobLocator(l) => String::from_utf8(c.read_lob(l).expect("read clob")).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert!(persisted_c.starts_with("达梦中文写"));
+    c.execute("DELETE FROM DM_RT_LBW WHERE ID = 901").expect("cleanup");
+    c.execute("COMMIT").expect("cleanup commit");
 }
 
 /// go-dm lobMode 2: the driver reads every LOB of a result set while its

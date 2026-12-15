@@ -29,10 +29,23 @@ pub struct StartupMessage {
 impl StartupMessage {
     /// Create a new startup message with default values.
     pub fn new() -> Self {
-        // Generate random-looking key bytes (XOR pattern to avoid all-zeros)
+        // 64 bytes of real randomness (time-seeded PCG): the server validates
+        // this block and declines the challenge/key exchange when it is
+        // degenerate — a synthetic pattern makes the STARTUP response come
+        // back without the 64-byte challenge, the login credentials go out
+        // unencrypted, and the session loses the in-place LOB-write
+        // capability (LOB_SETDATA corrupts instead of applying).
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E3779B97F4A7C15);
+        let mut state = nanos | 1;
         let mut key = [0u8; 64];
-        for i in 0..64 {
-            key[i] = ((i * 7 + 13) & 0xFF) as u8;
+        for b in key.iter_mut() {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *b = (state >> 33) as u8;
         }
         Self {
             // Declare the official driver version: servers gate the
