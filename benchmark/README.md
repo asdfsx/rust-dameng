@@ -2,6 +2,8 @@
 
 对比四个 DM8 驱动在同一机器、同一数据库（本地 Docker 容器 `cm-test-dameng`，DM8 8.1.2.x，127.0.0.1:5236，SYSDBA）上的表现。
 
+> 定位过程、每步实测与测试证据的完整记录见 [OPTIMIZATION_LOG.md](OPTIMIZATION_LOG.md)；帧计数诊断工具为 `scripts/frame_count_proxy.py`。
+
 ## 目录结构
 
 | 目录 | 驱动 | 语言 | 说明 |
