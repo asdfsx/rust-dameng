@@ -236,17 +236,32 @@ impl Row {
         ))
     }
 
-    /// Strip the NBLOB head of an in-row LOB cell, returning the payload.
-    /// Head: [flag u8 = 0x01][blob_id i64][len i32][data] (13 bytes).
-    fn lob_in_row<'a>(cell: &'a [u8]) -> Option<&'a [u8]> {
-        if cell.len() >= 13 && cell[0] == NBLOB_HEAD_IN_ROW {
-            let len = i32::from_le_bytes(cell[9..13].try_into().unwrap()) as usize;
-            if cell.len() >= 13 + len {
-                return Some(&cell[13..13 + len]);
-            }
-        }
-        None
+/// NBLOB in-row head sizes (go-dm zn.go:28-32): the basic head is
+/// flag(1) + blob_id(8) + len(4) = 13; the extended head appended by
+/// NewLobFlag=1 sessions (which this driver always logs in with) adds
+/// out-row locator + table/column/row ids + FPA address, totalling 43.
+const NBLOB_INROW_HEAD_SIZE: usize = 13;
+const NBLOB_EX_HEAD_SIZE: usize = 43;
+
+/// Strip the NBLOB head of an in-row LOB cell, returning the payload.
+///
+/// Both head layouts carry `len` at offset 9; the basic head is 13 bytes
+/// and the extended one 43, so the cell length tells them apart exactly:
+/// basic = 13 + len, extended = 43 + len.
+fn lob_in_row(cell: &[u8]) -> Option<&[u8]> {
+    if cell.len() < Self::NBLOB_INROW_HEAD_SIZE || cell[0] != NBLOB_HEAD_IN_ROW {
+        return None;
     }
+    let len = i32::from_le_bytes(cell[9..13].try_into().unwrap()) as usize;
+    let head = if cell.len() >= Self::NBLOB_EX_HEAD_SIZE + len {
+        Self::NBLOB_EX_HEAD_SIZE
+    } else if cell.len() >= Self::NBLOB_INROW_HEAD_SIZE + len {
+        Self::NBLOB_INROW_HEAD_SIZE
+    } else {
+        return None;
+    };
+    Some(&cell[head..head + len])
+}
 
     fn is_lob_type(&self, idx: usize) -> bool {
         matches!(

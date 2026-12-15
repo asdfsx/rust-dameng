@@ -1106,7 +1106,33 @@ impl Client {
         if !matches!(self.state, State::Ready) {
             return Err(Error::NotConnected);
         }
-        let rs = self.do_prepare_execute(&[], sql, false)?;
+
+        // Direct execution (OPE, session handle) — no statement allocated,
+        // nothing prepared or cached. go-dm's non-prepared Exec takes this
+        // path too; preparing every plain statement cost three extra round
+        // trips and filled the prepared-statement cache with DDL text.
+        let ready_frame = Frame::new(READY, 0, 0);
+        self.write_all(&ready_frame.encode())?;
+        self.read_message()?;
+
+        let exec = ExecMessage::new(sql, 0);
+        let frame_bytes = dameng_protocol::message::exec::encode_ope_frame(
+            0,
+            self.auto_commit,
+            false,
+            &exec.encode_payload(),
+        );
+        self.write_all(&frame_bytes)?;
+
+        let rs = self.read_exec_response(false, &[])?;
+
+        // DM server doesn't auto-commit by default. When auto_commit is
+        // true, send a COMMIT after each statement to match the expected
+        // behavior.
+        if self.auto_commit {
+            self.do_commit()?;
+        }
+
         Ok(rs.total_row_count)
     }
 

@@ -291,3 +291,20 @@ fn parameterized_select_is_paginated() {
         assert_eq!(row.get_i32(1).unwrap(), 2 * l, "LEVEL*2 at {i}");
     }
 }
+
+/// Same in-row LOB head offset as the BLOB round-trip above, through the
+/// text path: a small CLOB lives in the extended NBLOB head and used to
+/// decode as head bytes instead of the text.
+#[test]
+fn clob_roundtrip_in_row_text() {
+    let Some(mut c) = gated() else { return };
+    let _ = c.execute("DROP TABLE DM_RT_CLOB");
+    c.execute("CREATE TABLE DM_RT_CLOB (C CLOB)").expect("create");
+    let text = "行内 CLOB：hello, 达梦";
+    c.execute_with_params("INSERT INTO DM_RT_CLOB VALUES (?)", &[&text])
+        .expect("insert clob");
+
+    let rs = c.query("SELECT C FROM DM_RT_CLOB").expect("select");
+    assert_eq!(rs.first().unwrap().get_str(0).expect("clob readback"), text);
+    let _ = c.execute("DROP TABLE DM_RT_CLOB");
+}
