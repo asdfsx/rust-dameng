@@ -19,7 +19,7 @@
 | 4 | 每次借用都跑 `SELECT 1 FROM DUAL` 健康探测 | `Pool::get`，每次借用 2 个往返 | database/sql：不在借用时探测；通信错误返回 `ErrBadConn` 由池丢弃连接并在新连接上重试 | **已修复** |
 | 5 | 错误码非结构化 | 查询错误塞进 `QueryFailed(String)`，边界逻辑用 `msg.contains("-2002")` 字符串匹配；`ServerError(i32, String)` 变体闲置 | `DmError{ErrCode, ErrText}`，`Error %d: %s` | **已修复** |
 | 6 | BDTA 行集格式不支持 | `from_wire` 直接返回 Err | 需客户端登录时请求 `isBdtaRS`（默认 false）服务器才发 | **非当前缺口**：本驱动从不请求，该分支不可达；仅在开启 BDTA 做性能优化时才需要 |
-| 7 | 类型覆盖窄 | 无 INTERVAL、ARRAY/CLASS/CURSOR、多结果集（TIME_TZ/DATETIME_TZ 原本已支持） | 全覆盖（`zzn.go:346-433`、`u.go:807-981`） | **第一批已修复**（INTERVAL、`get_bool`、`get_time`）；第二批 ARRAY/RECORD、第三批 CURSOR/多结果集待做 |
+| 7 | 类型覆盖窄 | 无 INTERVAL、ARRAY/CLASS/CURSOR、多结果集（TIME_TZ/DATETIME_TZ 原本已支持） | 全覆盖（`zzn.go:346-433`、`u.go:807-981`） | **第一批已修复**（INTERVAL、`get_bool`、`get_time`）；**第二批已修复**（ARRAY/VARRAY/嵌套表、CLASS/RECORD，含嵌套、空集合、NULL 字段、行外大值）；第三批 CURSOR 输出参数/多结果集、复合类型**参数绑定**待做 |
 | 8 | LOB 能力 | 仅 `read_lob` 一次读全；无分块流式、无 lobMode、无写/截断 | `lobMode 1/2`、`DmBlob` Read/Write/Truncate | 待讨论 |
 | 9 | 结果集全量物化 | `query()` 内部 fetch 到底；`fetch_more` 公开但无流式 Rows API | `Rows.Next` 按需分批取 | 待讨论 |
 
@@ -40,7 +40,7 @@
 | 15 | 列 `baseName` 已请求但在 `Column` 中丢弃；`fetch_more` 的 prefetch 字节参数被忽略 | 待讨论 |
 | 16 | **dameng-types 4 个测试陈旧**：断言用旧类型码（INT=4），实现已按 `zzn.go` 线上表（INT=7）修正 | 待讨论 |
 | 17 | **sync crate 预存在失败**：`blob_roundtrip_returns_inserted_bytes`（BLOB 回读全 0）、`stmt_cache_reuses_prepared_statements`（相同 SQL 缓存条目数 ≠ 1） | **已修复**（根因见下） |
-| 18 | **类型化取值遇 NULL 报错**：`QueryRowRef::get::<Option<&str>>` 对 NULL 列返回 `DecodeError("column is NULL")`（`async_query` 示例因此失败，HEAD 上即如此） | 待讨论 |
+| 18 | **空结果集伪造出一行全 NULL 的垃圾行**（表现为 `get::<T>` 报 `column is NULL`，`async_query` 示例因此失败）；参数化空结果还会卡满 30s 读超时 | **已修复** |
 
 ## 已修复项的细节
 
@@ -87,15 +87,28 @@
 - `Row::get_str` 支持 INTERVAL（原先 `DecodeError`）；新增 `get_interval_ym` / `get_interval_ds` / `get_bool` / `get_time`；TIME 列的 `get_str` 不再带 `1900-01-01` 占位日期。
 - `DmValue::IntervalYm / IntervalDs` + `decode_value` 分支；sqlx 辅助路径可按文本绑定区间参数。
 
+### #18 空结果集
+
+- 根因不在类型化取值：空结果的数据帧只有列描述符、没有行，`from_wire` 的自适应解析在这种情况下把 `walk_from` 落回 0，把描述符字节当成行解析出 1 行全 NULL。这是首轮修 SELECT 丢行时引入的回归。修复：行起点始终取最后一个成功解析的描述符之后，即使其后没有字节。
+- 参数化空结果：BIND_EXEC2 的应答是一个 body=0 的纯行帧，两个 crate 都把它当“通知帧”（≤30B）跳过后等下一帧，直到 30s 读超时。tokio：绑定路由上的空帧即应答；sync：绑定路由分支提到跳过循环之前。
+- 验证：`async_query` 示例（含 NULL 地址行）输出 `2 Bob None`。
+
+### #7 第二批：ARRAY / CLASS / RECORD
+
+- 复合列在列描述符里是 `BLOB + scale 5`（go-dm `isComplexType`），列描述符数组之后紧跟每个复合列的 **TypeDescriptor**。此前驱动完全不知道该结构，任何查询一旦选中复合列，行起点就错位、整行解析成垃圾。
+- 新增 `dameng_types::complex`：`TypeDescriptor::unpack`（移植 go-dm `zzp.go:366-488`：ARRAY/SARRAY、CLASS 集合（objId=4：VARRAY/嵌套表）、CLASS/PLTYPE_RECORD 记录、标量），`decode_object_blob`（移植 `zzo.go` `bytesToObj/bytesToNestTab/bytesToTypeData`），`complex_text` 输出 `TYPE(v1,v2,…)`（与 disql 渲染一致，NULL 元素写作 `NULL`；类型名不带 schema）。
+- `Column.type_desc` 承载描述符；`FetchResponse::from_wire` 优先按帧头列数确定性解析，再按自适应回退；`Row::get_str` / `Row::get` 自动解码行内值（`DmValue::Array` / `DmValue::Struct`）；行外大值返回 `LobLocator`，用 `Client::read_composite(locator, &desc)` 一步读取并解码。
+- 未覆盖：复合类型作为**参数绑定**（go-dm `DmArray`/`DmStruct` 入参）、SARRAY 的独立布局（按 go-dm 移植但本服务器无样本可验证）。
+
 ### #3 连接池接受 ConnectOptions
 
 `Pool::new(opts: ConnectOptions, config)`，所有连接经 `Client::connect_with(&opts)` 创建；重置路径恢复 `opts.auto_commit`。全部调用方已迁移（示例 2 处、测试 1 处、池单测）。
 
 回归测试：`tokio-dameng/tests/async_residual.rs::pool_honours_connect_options`（`auto_commit(false)` 的池连接 INSERT 不提交，另一会话看不到）。
 
-## 验证记录（2026-12-15，全部四项完成后）
+## 验证记录（2026-12-15，#18 与 #7 第二批完成后）
 
-- `cargo test --workspace`：dameng 31 ✓ / tokio 16 ✓ / dameng-protocol 125+9 ✓；dameng-types 4 个失败为 #16。
-- `DM_TEST=1 cargo test -p tokio-dameng --test async_residual`：14/14 ✓（×3 轮）。
-- `DM_TEST=1 cargo test -p dameng --test server_roundtrip`：16/16 ✓。
+- `cargo test --workspace`：dameng 31 ✓ / tokio 18 ✓ / dameng-protocol 126+9 ✓ / dameng-types 33 ✓（+4 个 #16 陈旧断言）。
+- `DM_TEST=1 cargo test -p tokio-dameng --test async_residual`：16/16 ✓。
+- `DM_TEST=1 cargo test -p dameng --test server_roundtrip`：18/18 ✓。
 - `stress_test` 示例（池并发 4 组）通过；`data_types`、`crud` 示例通过；`async_query` 示例失败为 #18。

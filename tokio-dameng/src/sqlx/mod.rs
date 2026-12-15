@@ -39,6 +39,10 @@ pub struct QueryScalar<'a, S> {
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
+fn value_text(value: &dameng_types::DmValue) -> String {
+    dameng_types::complex::complex_text(value).unwrap_or_default()
+}
+
 fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::BindParam {
     match value {
         dameng_types::DmValue::Int(i) => dameng_protocol::message::BindParam {
@@ -148,6 +152,18 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
             scale: 0,
             direction: dameng_protocol::message::ParameterDirection::Input,
             value: Some(i.to_string().into_bytes()),
+        },
+        // Composite values are bound as their text form (`TYPE(v1,v2)`),
+        // which is valid DM literal syntax, typed like the composite column
+        // they came from (BLOB, scale 5).
+        dameng_types::DmValue::Array { ref type_name, .. }
+        | dameng_types::DmValue::Struct { ref type_name, .. } => dameng_protocol::message::BindParam {
+            type_name: type_name.clone(),
+            type_code: 12,
+            precision: 0,
+            scale: dameng_types::complex::COMPLEX_SCALE,
+            direction: dameng_protocol::message::ParameterDirection::Input,
+            value: Some(value_text(&value).into_bytes()),
         },
         dameng_types::DmValue::LobLocator(loc) => dameng_protocol::message::BindParam {
             type_name: if loc.is_clob {

@@ -9,6 +9,8 @@ pub mod encoding;
 pub use encoding::{ServerEncoding, encode_to_server, decode_from_server};
 pub mod interval;
 pub use interval::{IntervalDs, IntervalDsKind, IntervalYm, IntervalYmKind};
+pub mod complex;
+pub use complex::{TypeDescriptor, TypeKind};
 
 /// Dameng SQL value type enum.
 ///
@@ -181,6 +183,10 @@ pub enum DmValue {
     /// data exceeds 2048 bytes. The actual content must be fetched via LOBREAD
     /// protocol messages. This variant stores the raw 16-byte locator.
     LobLocator(LobLocator),
+    /// ARRAY / collection column value (`TYPE(v1,v2,…)`).
+    Array { type_name: String, items: Vec<DmValue> },
+    /// CLASS / RECORD column value (`TYPE(f1,f2,…)`).
+    Struct { type_name: String, fields: Vec<DmValue> },
     /// INTERVAL YEAR TO MONTH (wire type 20).
     IntervalYm(IntervalYm),
     /// INTERVAL DAY TO SECOND (wire type 21).

@@ -37,6 +37,7 @@
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
+use dameng_types::complex::{complex_text, decode_object_blob, is_complex_type, TypeDescriptor};
 use dameng_types::interval::{IntervalDs, IntervalYm};
 use dameng_types::encoding::{decode_from_server, ServerEncoding};
 use dameng_types::{DmValue, DmValueType};
@@ -192,6 +193,9 @@ pub struct Column {
     pub lob_tab_id: i32,
     /// LOB col_id (only set for BLOB/CLOB columns).
     pub lob_col_id: u16,
+    /// Element / field types of a composite column (ARRAY, CLASS, RECORD —
+    /// reported as BLOB with scale 5). `None` for every other column.
+    pub type_desc: Option<TypeDescriptor>,
 }
 
 /// A single row of data from a query result.
@@ -412,6 +416,22 @@ fn lob_in_row(cell: &[u8]) -> Option<&[u8]> {
                 let v = self.cell(idx)?;
                 Ok(decode_from_server(self.encoding, v))
             }
+            code::BLOB if self.col(idx).is_some_and(|c| c.type_desc.is_some()) => {
+                // Composite value (ARRAY / CLASS / RECORD): the in-row LOB
+                // payload is the serialized object.
+                let v = self.cell(idx)?;
+                let desc = self.col(idx).and_then(|c| c.type_desc.as_ref());
+                match (Self::lob_in_row(v), desc) {
+                    (Some(blob), Some(desc)) => decode_object_blob(blob, desc, self.encoding)
+                        .as_ref()
+                        .and_then(complex_text)
+                        .ok_or_else(|| self.type_err(idx, "composite value")),
+                    _ => Err(Error::DecodeError(format!(
+                        "column {} holds an out-of-row composite value — fetch it with Client::read_lob and decode it with dameng_types::complex::decode_object_blob",
+                        idx
+                    ))),
+                }
+            }
             code::CLOB => {
                 let v = self.cell(idx)?;
                 if v.first() == Some(&0x02) {
@@ -602,6 +622,9 @@ fn lob_in_row(cell: &[u8]) -> Option<&[u8]> {
             return Some(DmValue::Null);
         }
         let col = columns.get(idx)?;
+        if let (Some(desc), Some(blob)) = (&col.type_desc, Self::lob_in_row(data)) {
+            return decode_object_blob(blob, desc, self.encoding);
+        }
         let dm_ty = DmValueType::from_type_code(col.type_code)?;
         dameng_types::decode_value(
             dm_ty,
@@ -919,6 +942,7 @@ impl ExecResponse {
             let col = parse_column(payload, &mut cur, server_encoding)?;
             columns.push(col);
         }
+        parse_type_descriptors(payload, &mut cur, &mut columns, server_encoding)?;
         let col_arc: Arc<Vec<Column>> = Arc::new(columns.clone());
 
         // DML responses (col_count == 0, retSqlType 157/158/159): payload =
@@ -1164,5 +1188,30 @@ pub(crate) fn parse_column(payload: &[u8], cur: &mut usize, encoding: ServerEnco
         schema_name,
         lob_tab_id,
         lob_col_id,
+        type_desc: None,
     })
+}
+
+/// Parse the type descriptors that follow the column list in a result frame:
+/// one per composite column, in column order (go-dm zq.go:1487-1495).
+pub(crate) fn parse_type_descriptors(
+    payload: &[u8],
+    cur: &mut usize,
+    columns: &mut [Column],
+    encoding: ServerEncoding,
+) -> Result<()> {
+    for col in columns.iter_mut() {
+        if is_complex_type(col.type_code, i32::from(col.scale)) {
+            let desc = TypeDescriptor::unpack(payload, cur, encoding)
+                .ok_or_else(|| Error::DecodeError("truncated composite type descriptor".into()))?;
+            col.type_desc = Some(desc);
+        }
+    }
+    Ok(())
+}
+
+/// Whether a cell of a composite column holds its value in-row (as opposed
+/// to an out-of-row LOB locator).
+pub(crate) fn complex_in_row<'a>(cell: &'a [u8]) -> Option<&'a [u8]> {
+    Row::lob_in_row(cell)
 }

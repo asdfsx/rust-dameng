@@ -1662,6 +1662,28 @@ impl Client {
         wire_op!(self, self.read_lob_inner(locator).await)
     }
 
+    /// Fetch and decode an out-of-row composite value (ARRAY / CLASS /
+    /// RECORD column): `read_lob` on the cell's locator, then
+    /// [`dameng_types::complex::decode_object_blob`] with the column's
+    /// [`TypeDescriptor`](dameng_types::TypeDescriptor).
+    pub async fn read_composite(
+        &mut self,
+        locator: &dameng_types::LobLocator,
+        desc: &dameng_types::TypeDescriptor,
+    ) -> Result<dameng_types::DmValue> {
+        wire_op!(self, self.read_composite_inner(locator, desc).await)
+    }
+
+    async fn read_composite_inner(
+        &mut self,
+        locator: &dameng_types::LobLocator,
+        desc: &dameng_types::TypeDescriptor,
+    ) -> Result<dameng_types::DmValue> {
+        let blob = self.read_lob_inner(locator).await?;
+        dameng_types::complex::decode_object_blob(&blob, desc, self.server_encoding)
+            .ok_or_else(|| Error::DecodeError("invalid composite value payload".to_string()))
+    }
+
     async fn read_lob_inner(&mut self, locator: &dameng_types::LobLocator) -> Result<Vec<u8>> {
         if !matches!(self.state, State::Ready) {
             return Err(Error::NotConnected);

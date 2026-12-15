@@ -44,6 +44,7 @@ mod tests {
                 schema_name: "".to_string(),
                 lob_tab_id: 0,
                 lob_col_id: 0,
+                type_desc: None,
             },
             Column {
                 name: "NAME".to_string(),
@@ -57,6 +58,7 @@ mod tests {
                 schema_name: "".to_string(),
                 lob_tab_id: 0,
                 lob_col_id: 0,
+                type_desc: None,
             },
         ];
         let row = Row::new(vec![], std::sync::Arc::new(vec![]), ServerEncoding::Utf8);
@@ -79,6 +81,7 @@ mod tests {
             schema_name: "".to_string(),
             lob_tab_id: 0,
             lob_col_id: 0,
+            type_desc: None,
         }];
         let row = Row::new(vec![Some(vec![42, 0, 0, 0])], std::sync::Arc::new(vec![]), ServerEncoding::Utf8);
         let val = row.get_by_name(&columns, "ID").unwrap();

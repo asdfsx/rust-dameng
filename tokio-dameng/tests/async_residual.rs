@@ -496,3 +496,122 @@ fn empty_result_set_has_no_rows() {
         assert_eq!(rs.rows.len(), 1);
     });
 }
+
+    async fn setup(c: &mut Client) {
+        let _ = c.execute("DROP TABLE DM_RT_CT").await;
+        for t in ["DM_RT_CT_PERSON_ARR", "DM_RT_CT_BIG_ARR", "DM_RT_CT_PERSON", "DM_RT_CT_INT_ARR"] {
+            let _ = c.execute(&format!("DROP TYPE {t}")).await;
+        }
+        c.execute("CREATE TYPE DM_RT_CT_INT_ARR AS VARRAY(10) OF INT").await.expect("type int arr");
+        c.execute("CREATE TYPE DM_RT_CT_PERSON AS OBJECT (NAME VARCHAR(20), AGE INT)").await.expect("type person");
+        c.execute("CREATE TYPE DM_RT_CT_PERSON_ARR AS VARRAY(5) OF DM_RT_CT_PERSON").await.expect("type person arr");
+        c.execute("CREATE TYPE DM_RT_CT_BIG_ARR AS VARRAY(100) OF VARCHAR(200)").await.expect("type big arr");
+        c.execute(
+            "CREATE TABLE DM_RT_CT (
+                ID INT, A DM_RT_CT_INT_ARR, P DM_RT_CT_PERSON,
+                PA DM_RT_CT_PERSON_ARR, BIG DM_RT_CT_BIG_ARR)",
+        ).await.expect("create");
+        c.execute(
+            "INSERT INTO DM_RT_CT VALUES (1, DM_RT_CT_INT_ARR(1,2,3), DM_RT_CT_PERSON('alice', 30),
+                DM_RT_CT_PERSON_ARR(DM_RT_CT_PERSON('bob', 1), DM_RT_CT_PERSON('carol', 2)), NULL)",
+        ).await.expect("insert 1");
+        c.execute(
+            "INSERT INTO DM_RT_CT VALUES (2, DM_RT_CT_INT_ARR(), DM_RT_CT_PERSON('dave', NULL),
+                DM_RT_CT_PERSON_ARR(), NULL)",
+        ).await.expect("insert 2");
+        let mut items: Vec<String> = (1..=10).map(|i| format!("'{}_{i}'", "x".repeat(190))).collect();
+        items.push("'end'".to_string());
+        c.execute(&format!(
+            "INSERT INTO DM_RT_CT VALUES (3, NULL, NULL, NULL, DM_RT_CT_BIG_ARR({}))",
+            items.join(",")
+        )).await.expect("insert 3");
+        c.execute("COMMIT").await.expect("commit");
+    }
+
+    /// go-dm gap #7 (batch 2): composite columns — ARRAY / VARRAY, CLASS
+    /// (object) and nested arrays. A composite column is reported as BLOB
+    /// with scale 5 and its descriptor is followed by a TypeDescriptor; the
+    /// cell is a LOB head (in-row for small values, a locator otherwise).
+    #[test]
+    fn composite_array_and_record_columns_decode() {
+        let Some(rt) = gated_rt() else { return };
+        rt.block_on(async move {
+            let mut c = connect().await.expect("connect");
+            setup(&mut c).await;
+
+            let rs = c.query("SELECT * FROM DM_RT_CT ORDER BY ID").await.expect("select");
+            assert_eq!(rs.columns.len(), 5);
+            assert!(rs.columns[0].type_desc.is_none(), "INT column has no type descriptor");
+            assert!(rs.columns[1].type_desc.is_some(), "composite column carries one");
+            assert_eq!(rs.rows.len(), 3);
+
+            // In-row values.
+            let r1 = &rs.rows[0];
+            assert_eq!(r1.get_str(0).unwrap(), "1");
+            assert_eq!(r1.get_str(1).unwrap(), "DM_RT_CT_INT_ARR(1,2,3)");
+            assert_eq!(r1.get_str(2).unwrap(), "DM_RT_CT_PERSON(alice,30)");
+            assert_eq!(
+                r1.get_str(3).unwrap(),
+                "DM_RT_CT_PERSON_ARR(DM_RT_CT_PERSON(bob,1),DM_RT_CT_PERSON(carol,2))"
+            );
+            match r1.get(1, &rs.columns) {
+                Some(dameng_types::DmValue::Array { items, .. }) => {
+                    assert_eq!(items.len(), 3);
+                    assert!(matches!(&items[2], dameng_types::DmValue::Int(3)));
+                }
+                other => panic!("expected array, got {other:?}"),
+            }
+            match r1.get(2, &rs.columns) {
+                Some(dameng_types::DmValue::Struct { fields, .. }) => {
+                    assert!(matches!(&fields[0], dameng_types::DmValue::Text(s) if s == "alice"));
+                    assert!(matches!(&fields[1], dameng_types::DmValue::Int(30)));
+                }
+                other => panic!("expected struct, got {other:?}"),
+            }
+            assert!(matches!(
+                r1.get(3, &rs.columns),
+                Some(dameng_types::DmValue::Array { ref items, .. }) if items.len() == 2
+                    && matches!(items[0], dameng_types::DmValue::Struct { .. })
+            ));
+
+            // Empty collections and a NULL field.
+            let r2 = &rs.rows[1];
+            assert_eq!(r2.get_str(1).unwrap(), "DM_RT_CT_INT_ARR()");
+            assert_eq!(r2.get_str(2).unwrap(), "DM_RT_CT_PERSON(dave,NULL)");
+            assert_eq!(r2.get_str(3).unwrap(), "DM_RT_CT_PERSON_ARR()");
+            assert!(matches!(
+                r2.get(2, &rs.columns),
+                Some(dameng_types::DmValue::Struct { ref fields, .. }) if matches!(&fields[1], dameng_types::DmValue::Null)
+            ));
+
+            // NULL composite columns and an out-of-row value.
+            let r3 = &rs.rows[2];
+            assert!(r3.is_null(1) && r3.is_null(2) && r3.is_null(3));
+            let desc = rs.columns[4].type_desc.as_ref().expect("descriptor");
+            let locator = match r3.get(4, &rs.columns) {
+                Some(dameng_types::DmValue::LobLocator(loc)) => loc,
+                other => panic!("large composite value must be an out-of-row locator, got {other:?}"),
+            };
+            assert!(r3.get_str(4).unwrap_err().to_string().contains("out-of-row"));
+            let big = c.read_composite(&locator, desc).await.expect("read composite");
+            let text = dameng_types::complex::complex_text(&big).expect("text");
+            assert!(text.starts_with("DM_RT_CT_BIG_ARR("), "{text}");
+            assert!(text.ends_with(",end)"), "{text}");
+            match &big {
+                dameng_types::DmValue::Array { items, .. } => {
+                    assert_eq!(items.len(), 11);
+                    assert!(matches!(&items[10], dameng_types::DmValue::Text(s) if s == "end"));
+                }
+                other => panic!("{other:?}"),
+            }
+
+            // A plain query on the same connection still parses correctly.
+            let rs = c.query("SELECT 1 AS ID, 'x' AS N FROM DUAL").await.expect("plain select");
+            assert_eq!(rs.rows[0].get_str(1).unwrap(), "x");
+
+            let _ = c.execute("DROP TABLE DM_RT_CT").await;
+            for t in ["DM_RT_CT_PERSON_ARR", "DM_RT_CT_BIG_ARR", "DM_RT_CT_PERSON", "DM_RT_CT_INT_ARR"] {
+                let _ = c.execute(&format!("DROP TYPE {t}")).await;
+            }
+        });
+}

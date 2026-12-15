@@ -27,6 +27,7 @@ use bytes::{BufMut, BytesMut};
 use std::sync::Arc;
 
 use crate::error::Result;
+use dameng_types::complex::is_complex_type;
 use dameng_types::encoding::ServerEncoding;
 
 use super::response::{Column, Row, NULL_MARKER, OFFROW_MARKER};
@@ -117,6 +118,58 @@ pub struct FetchResponse {
 }
 
 impl FetchResponse {
+    /// Parse exactly `n` column descriptors, the type descriptors of any
+    /// composite columns among them, and require the rows to start right
+    /// after. `None` when the frame does not match that layout.
+    fn parse_descriptors(payload: &[u8], n: usize, encoding: ServerEncoding) -> Option<(Vec<Column>, usize)> {
+        let mut cur = 0usize;
+        let mut cols = Vec::with_capacity(n);
+        for _ in 0..n {
+            cols.push(super::response::parse_column(payload, &mut cur, encoding).ok()?);
+        }
+        super::response::parse_type_descriptors(payload, &mut cur, &mut cols, encoding).ok()?;
+        Self::at_rows(payload, cur).then_some((cols, cur))
+    }
+
+    /// Locate the column descriptors without a column count: parse columns
+    /// until the rows start, allowing for the type descriptors that follow
+    /// the column list when a composite column is present.
+    fn locate_descriptors(payload: &[u8], encoding: ServerEncoding) -> (Vec<Column>, usize) {
+        let mut cols: Vec<Column> = Vec::new();
+        let mut cur = 0usize;
+        while cur + 32 <= payload.len() && cols.len() < 512 {
+            let before = cur;
+            match super::response::parse_column(payload, &mut cur, encoding) {
+                Ok(col) => cols.push(col),
+                Err(_) => {
+                    cur = before;
+                    break;
+                }
+            }
+            if Self::at_rows(payload, cur) {
+                break;
+            }
+            if cols.iter().any(|c| is_complex_type(c.type_code, i32::from(c.scale))) {
+                let mut attempt = cols.clone();
+                let mut after = cur;
+                if super::response::parse_type_descriptors(payload, &mut after, &mut attempt, encoding).is_ok()
+                    && Self::at_rows(payload, after)
+                {
+                    cols = attempt;
+                    cur = after;
+                    break;
+                }
+            }
+        }
+        (cols, cur)
+    }
+
+    /// Whether the rows start at `pos`: a valid row chain, or too little
+    /// left to hold a row (an empty result set).
+    fn at_rows(payload: &[u8], pos: usize) -> bool {
+        Self::row_chain_valid(payload, pos) || payload.len().saturating_sub(pos) <= 4
+    }
+
     /// Check whether a contiguous length-prefixed row chain starts at
     /// `start` and covers the payload exactly. Each row is a u16 rlen
     /// covering the whole row; a valid chain ends precisely at the payload
@@ -172,28 +225,20 @@ impl FetchResponse {
         // when nothing follows (an empty result set: descriptors only), in
         // which case the walk finds no row. Only a payload with no parsable
         // descriptor at all is treated as rows from offset 0.
+        let header_cols = u16::from_le_bytes([header_area[2], header_area[3]]) as usize;
         let mut walk_from = 0usize;
         let mut cols: Vec<Column> = Vec::new();
         if !Self::row_chain_valid(payload, 0) {
-            let mut cur = 0usize;
-            while cur + 32 <= payload.len() && cols.len() < 512 {
-                let before = cur;
-                match super::response::parse_column(payload, &mut cur, server_encoding) {
-                    Ok(col) => {
-                        cols.push(col);
-                        if Self::row_chain_valid(payload, cur) {
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        cur = before;
-                        break;
-                    }
-                }
-            }
-            if !cols.is_empty() {
-                walk_from = cur;
-            }
+            // Prefer the header's column count (deterministic); fall back to
+            // locating the row chain adaptively.
+            let located = (1..=512)
+                .contains(&header_cols)
+                .then(|| Self::parse_descriptors(payload, header_cols, server_encoding))
+                .flatten();
+            let (c, from) = located
+                .unwrap_or_else(|| Self::locate_descriptors(payload, server_encoding));
+            cols = c;
+            walk_from = from;
         }
         // Row width: the caller-known columns if provided (pure FETCH
         // frames), otherwise the descriptors parsed above (EXEC inline
@@ -338,6 +383,7 @@ mod tests {
             schema_name: String::new(),
             lob_tab_id: 0,
             lob_col_id: 0,
+            type_desc: None,
         };
         let resp = FetchResponse::from_wire(&header, &payload, &[col], ServerEncoding::Utf8)
             .expect("parse");

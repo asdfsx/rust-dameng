@@ -269,6 +269,7 @@ mod tests {
                 table_name: "".to_string(),
                 schema_name: "".to_string(),
                 lob_tab_id: 0, lob_col_id: 0,
+                type_desc: None,
             },
             dameng_protocol::Column {
                 name: "NAME".to_string(),
@@ -279,6 +280,7 @@ mod tests {
                 table_name: "".to_string(),
                 schema_name: "".to_string(),
                 lob_tab_id: 0, lob_col_id: 0,
+                type_desc: None,
             },
         ];
         let row = Row::new(vec![Some(vec![1, 0, 0, 0]), Some(b"Alice".to_vec())], std::sync::Arc::new(vec![]), ServerEncoding::Utf8);

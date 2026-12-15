@@ -422,6 +422,8 @@ impl PrepareMeta {
                 Err(_) => break,
             }
         }
+        // Composite columns are followed by their type descriptors.
+        let _ = super::response::parse_type_descriptors(payload, &mut off, &mut columns, encoding);
         Self { params, columns }
     }
 }

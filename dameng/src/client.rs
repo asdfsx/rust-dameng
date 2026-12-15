@@ -1834,6 +1834,20 @@ impl Client {
         Ok(result)
     }
 
+    /// Fetch and decode an out-of-row composite value (ARRAY / CLASS /
+    /// RECORD column): `read_lob` on the cell's locator, then
+    /// [`dameng_types::complex::decode_object_blob`] with the column's
+    /// [`TypeDescriptor`](dameng_types::TypeDescriptor).
+    pub fn read_composite(
+        &mut self,
+        locator: &dameng_types::LobLocator,
+        desc: &dameng_types::TypeDescriptor,
+    ) -> Result<dameng_types::DmValue> {
+        let blob = self.read_lob(locator)?;
+        dameng_types::complex::decode_object_blob(&blob, desc, self.server_encoding)
+            .ok_or_else(|| Error::DecodeError("invalid composite value payload".to_string()))
+    }
+
     /// [DEPRECATED] Free a LOB locator on the server.
     ///
     /// No LOBFREE message exists in the official DM protocol (server-side LOB
