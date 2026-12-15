@@ -274,6 +274,10 @@ pub struct Client {
     pub server_crc_mode: u8,
     /// OUT-parameter raw values from the most recent CALL (header @32).
     pub(crate) last_out_params: Vec<Option<Vec<u8>>>,
+    /// Reusable direct-execute statement handle (go-dm stmtPool): allocated
+    /// once, then reused by every direct query — saves the allocate/free
+    /// round trips per query (2 of 4 frames/query with per-query allocation).
+    pub(crate) pooled_stmt: Option<u32>,
     /// Per-row affected counts from the most recent batch execution.
     pub last_update_counts: Vec<i64>,
     /// Set by pool release when the connection was returned with an open
@@ -316,6 +320,7 @@ impl Client {
             last_insert_id: 0,
             db_timezone: 0,
             last_out_params: Vec::new(),
+            pooled_stmt: None,
             server_msg_version: 0,
             server_crc_mode: 0,
             last_update_counts: Vec::new(),
@@ -1047,7 +1052,14 @@ impl Client {
         // statement) → EXEC(5) with the direct-execute opts and the SQL in
         // the body → FETCH loop on the statement id. The BIND_EXEC2 route
         // cannot be FETCH-paginated, and OPE(91) results carry no cursor.
-        let stmt_id = self.allocate_statement().await?;
+        // go-dm stmtPool model: the server-side handle is allocated once and
+        // reused by every direct query (EXEC re-prepares it); each query
+        // then costs 2 frames (EXEC + FETCH) instead of 4
+        // (allocate + EXEC + FETCH + free).
+        let stmt_id = match self.pooled_stmt.take() {
+            Some(id) => id,
+            None => self.allocate_statement().await?,
+        };
 
         let mut opts = [0u8; 44];
         opts[0] = if self.auto_commit { 1 } else { 0 }; // autoCommit
@@ -1062,15 +1074,27 @@ impl Client {
         let bytes = frame.encode_with_payload(&body);
         self.write_all(&bytes).await?;
 
-        let mut rs = self.read_exec_response(true).await?;
+        let mut rs = match self.read_exec_response(true).await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = self.free_statement(stmt_id).await;
+                return Err(e);
+            }
+        };
         // The initial response only carries the first batch (~100 rows);
         // keep FETCHing until the server returns an empty batch.
         rs.cursor_id = stmt_id as i16;
-        self.fetch_all_batches(&mut rs).await?;
-        // Free the statement (dm-pure sends cmd=4 after every query —
-        // without it the per-session statement table exhausts and later
-        // allocations/FETCHes fail with -2002 "unprepared").
-        self.free_statement(stmt_id).await?;
+        if let Err(e) = self.fetch_all_batches(&mut rs).await {
+            // The handle may be in an undefined state after a mid-stream
+            // failure — release it instead of pooling.
+            let _ = self.free_statement(stmt_id).await;
+            return Err(e);
+        }
+        // Return the handle to the pool (go-dm stmtPool): the result is
+        // fully materialized, so the cursor is done; the next EXEC on this
+        // handle re-prepares it. No free frame — the server reclaims the
+        // statement at session end.
+        self.pooled_stmt = Some(stmt_id);
         Ok(rs)
     }
 

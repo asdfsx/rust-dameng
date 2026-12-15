@@ -202,6 +202,13 @@ impl FetchResponse {
         // runs until the body is exhausted. The frame's declared row count
         // is only a hint — trusting it drops trailing rows in the final
         // batch (e.g. 1120 declared vs 1189 present).
+        // One Arc per batch: cloning the column Vec inside the row loop
+        // cost ~6 String allocations per row (20000-row fetch = 120k+).
+        let col_arc = Arc::new(if columns.is_empty() {
+            cols.clone()
+        } else {
+            columns.to_vec()
+        });
         let mut pos = walk_from;
         while pos + 2 <= payload.len() {
             let rlen = u16::from_le_bytes([payload[pos], payload[pos + 1]]) as usize;
@@ -248,12 +255,7 @@ impl FetchResponse {
                     }
                 }
             }
-            let row_cols = if columns.is_empty() {
-                cols.clone()
-            } else {
-                columns.to_vec()
-            };
-            let mut row = Row::new(values, Arc::new(row_cols), server_encoding);
+            let mut row = Row::new(values, Arc::clone(&col_arc), server_encoding);
             row.row_id = (rec_id & 0xffff) as u16;
             rows.push(row);
             pos = row_end;
