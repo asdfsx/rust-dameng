@@ -474,3 +474,25 @@ fn max_lifetime_recycles_connection() {
         assert_ne!(new_sid, sid, "expired connection must be recycled");
     });
 }
+
+/// An empty result set (descriptors only, no rows) must yield zero rows —
+/// the descriptors used to be walked as one all-NULL garbage row, so
+/// `for row in rs` ran once and typed accessors failed with "column is NULL".
+#[test]
+fn empty_result_set_has_no_rows() {
+    let Some(rt) = gated_rt() else { return };
+    rt.block_on(async move {
+        let mut c = connect().await.expect("connect");
+        let rs = c.query("SELECT 1 AS ID, 'x' AS N FROM DUAL WHERE 1 = 0").await.expect("query");
+        assert_eq!(rs.columns.len(), 2);
+        assert_eq!(rs.rows.len(), 0, "empty result must have no rows");
+        let rs = c
+            .query_with_params("SELECT LEVEL FROM DUAL WHERE 1 = 0 CONNECT BY LEVEL <= ?", &[&10i32])
+            .await
+            .expect("parameterized query");
+        assert_eq!(rs.rows.len(), 0);
+        // The next query on the same (pooled) statement handle still works.
+        let rs = c.query("SELECT 1 FROM DUAL").await.expect("query");
+        assert_eq!(rs.rows.len(), 1);
+    });
+}

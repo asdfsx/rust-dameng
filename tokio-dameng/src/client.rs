@@ -1406,7 +1406,20 @@ impl Client {
                 if frame.response_code < 0 {
                     return Err(Error::ServerError(self.server_error(&frame, &payload)));
                 }
-                // Short ACK notices precede the data frame.
+                // Short ACK notices precede the data frame. A body-less
+                // frame is the answer itself on the bind route: an empty
+                // result set sends its rows-only frame with no rows, and
+                // waiting for another frame would hang until the read
+                // timeout.
+                if payload.is_empty() && !columns.is_empty() {
+                    break FetchResponse::from_wire(
+                        &frame.header_area,
+                        &payload,
+                        columns,
+                        self.server_encoding,
+                    )
+                    .map_err(Error::Protocol)?;
+                }
                 if payload.len() <= 30 {
                     seen += 1;
                     if seen > 16 {

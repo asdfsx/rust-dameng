@@ -166,8 +166,12 @@ impl FetchResponse {
         //   server writes 1 for a 2-column query);
         // - pure FETCH frames: rows only.
         // Adaptive detection: if the payload is already a valid row chain,
-        // walk from 0; otherwise skip descriptors until a valid row chain
+        // walk from 0; otherwise parse descriptors until a valid row chain
         // appears (validated by walking it to the exact end of the payload).
+        // The rows start right after the last descriptor that parsed — also
+        // when nothing follows (an empty result set: descriptors only), in
+        // which case the walk finds no row. Only a payload with no parsable
+        // descriptor at all is treated as rows from offset 0.
         let mut walk_from = 0usize;
         let mut cols: Vec<Column> = Vec::new();
         if !Self::row_chain_valid(payload, 0) {
@@ -178,7 +182,6 @@ impl FetchResponse {
                     Ok(col) => {
                         cols.push(col);
                         if Self::row_chain_valid(payload, cur) {
-                            walk_from = cur;
                             break;
                         }
                     }
@@ -188,7 +191,9 @@ impl FetchResponse {
                     }
                 }
             }
-            walk_from = if Self::row_chain_valid(payload, cur) { cur } else { walk_from };
+            if !cols.is_empty() {
+                walk_from = cur;
+            }
         }
         // Row width: the caller-known columns if provided (pure FETCH
         // frames), otherwise the descriptors parsed above (EXEC inline
@@ -280,6 +285,36 @@ mod tests {
     use dameng_types::encoding::ServerEncoding;
 
     /// A FETCH response header with total=100 rows and 1 row in this batch.
+    /// An empty result set: the data frame carries the column descriptors
+    /// and nothing else. It used to be walked from offset 0, parsing the
+    /// descriptor bytes as one all-NULL row.
+    #[test]
+    fn descriptors_only_frame_has_no_rows() {
+        let mut header = [0u8; 44];
+        header[2..4].copy_from_slice(&2u16.to_le_bytes());
+        let col = |name: &[u8]| -> Vec<u8> {
+            let mut d = vec![0u8; 32];
+            d[0..4].copy_from_slice(&7i32.to_le_bytes());
+            d[24..26].copy_from_slice(&(name.len() as u16).to_le_bytes());
+            d[26..28].copy_from_slice(&7u16.to_le_bytes());
+            d.extend_from_slice(name);
+            d.extend_from_slice(b"INTEGER");
+            d.extend_from_slice(&[0, 0]);
+            d
+        };
+        let mut payload = col(b"ID");
+        payload.extend(col(b"N"));
+        let resp = FetchResponse::from_wire(&header, &payload, &[], ServerEncoding::Utf8).unwrap();
+        assert_eq!(resp.columns.len(), 2);
+        assert!(resp.rows.is_empty(), "empty result must not fabricate a row");
+
+        // A trailing pad byte after the descriptors changes nothing.
+        payload.push(0);
+        let resp = FetchResponse::from_wire(&header, &payload, &[], ServerEncoding::Utf8).unwrap();
+        assert_eq!(resp.columns.len(), 2);
+        assert!(resp.rows.is_empty());
+    }
+
     #[test]
     fn fetch_response_parses_header_counts() {
         let mut header = [0u8; 44];

@@ -432,3 +432,19 @@ fn interval_time_and_bool_columns_decode() {
 
     let _ = c.execute("DROP TABLE DM_RT_TYPES");
 }
+
+/// An empty result set must yield zero rows (see the tokio twin: the
+/// descriptors used to be walked as one all-NULL garbage row).
+#[test]
+fn empty_result_set_has_no_rows() {
+    let Some(mut c) = gated() else { return };
+    let rs = c.query("SELECT 1 AS ID, 'x' AS N FROM DUAL WHERE 1 = 0").expect("query");
+    assert_eq!(rs.columns.len(), 2);
+    assert_eq!(rs.rows.len(), 0, "empty result must have no rows");
+    let rs = c
+        .query_with_params("SELECT LEVEL FROM DUAL WHERE 1 = 0 CONNECT BY LEVEL <= ?", &[&10i32])
+        .expect("parameterized query");
+    assert_eq!(rs.rows.len(), 0);
+    let rs = c.query("SELECT 1 FROM DUAL").expect("query");
+    assert_eq!(rs.rows.len(), 1);
+}

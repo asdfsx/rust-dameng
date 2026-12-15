@@ -1219,6 +1219,27 @@ impl Client {
         // and its `f.length > 30` result rule).
         let mut guard = 0;
         let (mut frame, mut payload) = self.read_message()?;
+        // BIND_EXEC2 result frame: rows only — possibly none. An empty
+        // result set sends a body-less frame, which must be consumed here
+        // instead of being skipped as a notice below (waiting for another
+        // frame would hang until the read timeout).
+        if has_result_set && !known_columns.is_empty() {
+            if frame.response_code < 0 {
+                return Err(Error::ServerError(self.server_error(&frame, &payload)));
+            }
+            let fr = FetchResponse::from_wire(
+                &frame.header_area,
+                &payload,
+                known_columns,
+                self.server_encoding,
+            )?;
+            return Ok(ResultSet::with_data(
+                known_columns.to_vec(),
+                fr.rows,
+                frame.handle as i16,
+                fr.total_row_count.max(0) as u64,
+            ));
+        }
         while has_result_set && guard < 8 && frame.body_len <= 30 {
             (frame, payload) = self.read_message()?;
             guard += 1;
@@ -1233,23 +1254,6 @@ impl Client {
             // OPE(91) DML: empty ACK with affected rows in header reserved area at offset 24.
             let affected = frame.update_count;
             return Ok(ResultSet::with_data(Vec::new(), Vec::new(), 0, affected));
-        }
-
-        if frame.msg_type == ACK && has_result_set && !known_columns.is_empty() {
-            // BIND_EXEC2 result frame: rows only, parsed with the prepared
-            // columns.
-            let fr = FetchResponse::from_wire(
-                &frame.header_area,
-                &payload,
-                known_columns,
-                self.server_encoding,
-            )?;
-            return Ok(ResultSet::with_data(
-                known_columns.to_vec(),
-                fr.rows,
-                frame.handle as i16,
-                fr.total_row_count.max(0) as u64,
-            ));
         }
 
         if frame.msg_type == ACK {
