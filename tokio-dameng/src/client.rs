@@ -2308,8 +2308,12 @@ impl Client {
                 }
             }
             let stream = self.stream.as_mut().ok_or(Error::NotConnected)?;
-            let mut tmp = vec![0u8; 65536];
-            let n = match stream.read(&mut tmp).await {
+            // Read directly into rx_buf's spare capacity — no per-read 64KB
+            // scratch allocation/zeroing, no extend copy (was
+            // vec![0u8; 65536] + extend_from_slice: two allocations and two
+            // copies per read syscall).
+            self.rx_buf.reserve(65536);
+            let n = match stream.read_buf(&mut self.rx_buf).await {
                 Ok(n) => n,
                 Err(e) => {
                     self.state = State::Closed;
@@ -2320,7 +2324,6 @@ impl Client {
                 self.state = State::Closed;
                 return Err(Error::ConnectionFailed("connection closed".to_string()));
             }
-            self.rx_buf.extend_from_slice(&tmp[..n]);
         }
     }
 
