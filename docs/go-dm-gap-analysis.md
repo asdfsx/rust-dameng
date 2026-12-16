@@ -21,7 +21,7 @@
 | 6 | BDTA 行集格式不支持 | `from_wire` 直接返回 Err | 需客户端登录时请求 `isBdtaRS`（默认 false）服务器才发 | **非当前缺口**：本驱动从不请求，该分支不可达；仅在开启 BDTA 做性能优化时才需要 |
 | 7 | 类型覆盖窄 | 无 INTERVAL、ARRAY/CLASS/CURSOR、多结果集（TIME_TZ/DATETIME_TZ 原本已支持） | 全覆盖（`zzn.go:346-433`、`u.go:807-981`） | **第一批已修复**（INTERVAL、`get_bool`、`get_time`）；**第二批已修复**（ARRAY/VARRAY/嵌套表、CLASS/RECORD，含嵌套、空集合、NULL 字段、行外大值）；**第三批已修复**（多结果集、CURSOR 输出参数）；**第三批已修复**（多结果集、CURSOR 输出参数、复合参数绑定） |
 | 8 | LOB 能力 | ~~仅 `read_lob` 一次读全；无分块流式、无 lobMode、无写/截断~~ | `lobMode 1/2`、`DmBlob` Read/Write/Truncate | **已修复**（读/流式/lobMode/绑定全覆盖；in-place 写见 #8 详情：官方驱动不发、本服务器不落盘） |
-| 9 | 结果集全量物化 | `query()` 内部 fetch 到底；`fetch_more` 公开但无流式 Rows API | `Rows.Next` 按需分批取 | 待讨论 |
+| 9 | 结果集全量物化 | `query()` 内部 fetch 到底；`fetch_more` 公开但无流式 Rows API | `Rows.Next` 按需分批取 | **已修复**（tokio `query_stream[_with_params]` + sync `query_rows[_with_params]`：借用式 `Rows`/`QueryStream`，首批判零往返、批耗尽才 FETCH；max_rows/columnNameCase/clobToBytes/lobMode 全部生效；Drop 未读完走 multi_stmt 延迟放弃，读完归还池/释放语句） |
 
 ## P2 功能面
 

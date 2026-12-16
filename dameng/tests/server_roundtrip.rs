@@ -944,6 +944,77 @@ fn lob_inplace_write_refuses_by_default() {
 }
 
 /// The optimistic in-place write flow
+/// #9 streaming Rows API: 150 rows (> one inline batch) stream row by row,
+/// `max_rows` caps delivery, and an abandoned stream defers its cursor.
+#[test]
+fn query_rows_streams_and_caps() {
+    let Some(mut c) = gated() else { return };
+    c.execute("DROP TABLE DM_RT_STRM").ok();
+    c.execute("CREATE TABLE DM_RT_STRM (ID INT)").expect("create");
+    for i in 0..150 {
+        c.execute_with_params("INSERT INTO DM_RT_STRM VALUES (?)", &[&i]).expect("insert");
+    }
+    c.execute("COMMIT").expect("commit");
+
+    let opts = dameng::config::ConnectOptions::new(
+        &env("DM_HOST", "127.0.0.1"),
+        env("DM_PORT", "5236").parse().unwrap_or(5236),
+        &env("DM_USER", "SYSDBA"),
+        &env("DM_PASS", "SYSDBA001"),
+    )
+    .max_rows(10)
+    .column_name_case(dameng::config::ColumnNameCase::Upper);
+    let mut c = dameng::Client::connect_with(&opts).expect("connect");
+
+    // streaming with the cap: 10 rows delivered, then drained
+    let mut rows = c.query_rows("SELECT ID FROM DM_RT_STRM ORDER BY ID").expect("rows");
+    let mut seen = Vec::new();
+    while let Some(r) = rows.next() {
+        let r = r.expect("row");
+        seen.push(r.get_i32(0).expect("id"));
+    }
+    assert_eq!(seen.len(), 10, "max_rows caps the stream");
+    assert_eq!(seen[0], 0);
+    assert_eq!(rows.columns()[0].name, "ID", "columnNameCase=upper");
+    drop(rows);
+
+    // without the cap: all 150 rows stream across the batch boundary
+    let mut c = dameng::Client::connect_with(
+        &dameng::config::ConnectOptions::new(
+            &env("DM_HOST", "127.0.0.1"),
+            env("DM_PORT", "5236").parse().unwrap_or(5236),
+            &env("DM_USER", "SYSDBA"),
+            &env("DM_PASS", "SYSDBA001"),
+        )
+        .column_name_case(dameng::config::ColumnNameCase::Upper),
+    )
+    .expect("connect");
+    let mut rows = c.query_rows("SELECT ID FROM DM_RT_STRM ORDER BY ID").expect("rows");
+    let mut count = 0usize;
+    let mut last = -1i32;
+    while let Some(r) = rows.next() {
+        let r = r.expect("row");
+        let id = r.get_i32(0).expect("id");
+        assert_eq!(id, count as i32, "streaming order");
+        last = id;
+        count += 1;
+    }
+    assert_eq!(count, 150, "all rows stream across batch boundaries");
+    assert_eq!(last, 149);
+    assert_eq!(rows.columns()[0].name, "ID", "columnNameCase=upper");
+    drop(rows);
+
+    // abandoned mid-stream: the next query on the same client still works
+    // (deferred abandon), and the data is intact.
+    let mut rows = c.query_rows("SELECT ID FROM DM_RT_STRM ORDER BY ID").expect("rows");
+    let _ = rows.next();
+    drop(rows);
+    let rs = c.query("SELECT COUNT(*) FROM DM_RT_STRM").expect("query after abandon");
+    assert_eq!(rs.rows.len(), 1);
+
+    c.execute("DROP TABLE DM_RT_STRM").ok();
+    c.execute("COMMIT").ok();
+}
 /// #10 connect options with wire/client behaviour: `max_rows` caps the fetch
 /// loop (opts @7..15 carry it server-side), `columnNameCase` rewrites the
 /// metadata names, `clobToBytes` returns in-row CLOB cells as bytes.

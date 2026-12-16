@@ -30,6 +30,121 @@ fn in_row_cell(payload: Vec<u8>) -> Vec<u8> {
 
 /// Chunk-by-chunk reader over a LOB, created with [`Client::lob_reader`].
 /// Holding it borrows the connection; drop it to use the connection again.
+/// Streaming result set: rows are delivered one at a time; each further
+/// batch is FETCHed only when the caller walks past the current one (go-dm
+/// `Rows.Next` semantics). Borrowing pattern — the stream holds `&mut
+/// Client` (see [`Client::query_stream`]).
+///
+/// Rows honour the connect options (`columnNameCase`, `clobToBytes`,
+/// `max_rows`).
+pub struct QueryStream<'a> {
+    client: &'a mut Client,
+    rs: ResultSet,
+    stmt_id: u32,
+    /// Index of the next row to deliver.
+    pos: usize,
+    /// Server has no more rows (the cursor is drained).
+    exhausted: bool,
+    delivered: u64,
+}
+
+impl<'a> QueryStream<'a> {
+    fn new(client: &'a mut Client, rs: ResultSet, stmt_id: u32) -> Self {
+        Self { client, rs, stmt_id, pos: 0, exhausted: false, delivered: 0 }
+    }
+
+    /// Result-set column metadata (post `columnNameCase`).
+    pub fn columns(&self) -> &[dameng_protocol::Column] {
+        &self.rs.columns
+    }
+
+    /// Deliver the next row, FETCHing a new batch when the current one is
+    /// exhausted. `Ok(None)` = the result set is fully drained.
+    pub async fn next(&mut self) -> Result<Option<Row>> {
+        if self.client.max_rows > 0 && self.delivered >= self.client.max_rows as u64 {
+            self.finish().await?;
+            return Ok(None);
+        }
+        if self.pos < self.rs.rows.len() {
+            let row = self.rs.rows[self.pos].clone();
+            self.pos += 1;
+            self.delivered += 1;
+            return Ok(Some(row));
+        }
+        if self.exhausted {
+            return Ok(None);
+        }
+        // Walked past the current batch: FETCH the next one. A statement
+        // whose result fit in the inline batch was freed by the server right
+        // after the EXEC response — its FETCH answers -2002 "unprepared",
+        // which means complete (the materializing path treats it the same).
+        let before = self.rs.rows.len();
+        match self
+            .client
+            .fetch_more_inner(&mut self.rs, before, 0)
+            .await
+        {
+            Ok(_) => {}
+            Err(Error::ServerError(se))
+                if se.code == server_code::STATEMENT_NOT_PREPARED
+                    || se.code == server_code::RESULT_SET_END =>
+            {
+                self.exhausted = true;
+            }
+            Err(e) => {
+                let _ = self.client.free_statement_inner(self.stmt_id).await;
+                return Err(e);
+            }
+        }
+        if self.rs.rows.len() == before {
+            self.exhausted = true;
+        }
+        for row in &mut self.rs.rows[before..] {
+            row.clob_as_bytes = self.client.clob_to_bytes;
+        }
+        if self.exhausted {
+            self.finish().await?;
+            return Ok(None);
+        }
+        if self.pos < self.rs.rows.len() {
+            let row = self.rs.rows[self.pos].clone();
+            self.pos += 1;
+            self.delivered += 1;
+            Ok(Some(row))
+        } else {
+            self.exhausted = true;
+            self.finish().await?;
+            Ok(None)
+        }
+    }
+
+    /// Statement lifecycle on drain: pool (or mark for multi-result sets),
+    /// mirroring the materializing path.
+    async fn finish(&mut self) -> Result<()> {
+        self.exhausted = true;
+        self.rs.more_results = self.client.more_results_pending;
+        if self.rs.more_results {
+            self.client.multi_stmt = Some(self.stmt_id);
+        } else {
+            self.client.pooled_stmt = Some(self.stmt_id);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for QueryStream<'_> {
+    fn drop(&mut self) {
+        // No I/O in drop (async): exhausted streams were already pooled by
+        // `next`; abandoned mid-stream cursors are marked for the deferred
+        // `abandon_multi_results` on the client's next use.
+        if self.exhausted {
+            self.client.pooled_stmt = Some(self.stmt_id);
+        } else {
+            self.client.multi_stmt = Some(self.stmt_id);
+        }
+    }
+}
+
 pub struct LobReader<'a> {
     client: &'a mut Client,
     cursor: dameng_types::LobLocator,
@@ -1122,6 +1237,27 @@ impl Client {
             return self.query_inner(sql).await;
         }
 
+        let (stmt_id, mut rs) = self.bind_select(params, sql).await?;
+        // BIND_EXEC2 SELECT: FETCH uses the allocated statement id as the
+        // cursor; keep fetching until the server returns an empty batch.
+        self.fetch_all_batches(&mut rs).await?;
+        self.finish_result_set(&mut rs);
+        rs.more_results = self.more_results_pending;
+        if rs.more_results {
+            self.multi_stmt = Some(stmt_id);
+        }
+        Ok(rs)
+    }
+
+    /// Parameterized-SELECT flow shared by `do_query_with_params` and
+    /// `query_stream_with_params`: prepare + BIND_EXEC2 with the row data
+    /// arriving inline. The caller owns `stmt_id` and decides between eager
+    /// materialization and streaming.
+    async fn bind_select(
+        &mut self,
+        params: &[dameng_protocol::message::BindParam],
+        sql: &str,
+    ) -> Result<(u32, ResultSet)> {
         let (stmt_id, meta) = self.acquire_prepared(sql).await?;
 
         let mut params = self.merge_server_params(params.to_vec(), &meta)?;
@@ -1143,16 +1279,48 @@ impl Client {
        );
         self.write_all(&bind_exec2.encode_frame(stmt_id)).await?;
 
-        let mut rs = self.read_exec_response(true, &meta.columns).await?;
+        let rs = self.read_exec_response(true, &meta.columns).await?;
         // BIND_EXEC2 SELECT: FETCH uses the allocated statement id as the
         // cursor; keep fetching until the server returns an empty batch.
+        let mut rs = rs;
         rs.cursor_id = stmt_id as i16;
-        self.fetch_all_batches(&mut rs).await?;
-        rs.more_results = self.more_results_pending;
-        if rs.more_results {
-            self.multi_stmt = Some(stmt_id);
-        }
-        Ok(rs)
+        Ok((stmt_id, rs))
+    }
+
+    /// Execute a SELECT and return a **streaming** result set (go-dm
+    /// `Rows.Next` semantics): the first row batch (~100 rows) arrives with
+    /// the EXEC response and is iterated with zero extra round trips; each
+    /// further batch is FETCHed only when the caller walks past it, so peak
+    /// memory stays at one batch instead of the whole result.
+    ///
+    /// The stream borrows the client. Options apply: `max_rows` caps the
+    /// delivered rows, `columnNameCase`/`clobToBytes`/`lobMode` behave as in
+    /// [`Client::query`]. Dropping the stream before exhausting it marks the
+    /// statement for deferred abandonment (no I/O in `drop`); exhausting it
+    /// returns the statement to the pool.
+    pub async fn query_stream(&mut self, sql: &str) -> Result<QueryStream<'_>> {
+        let (stmt_id, mut rs) = self.exec_select_direct(sql).await?;
+        rs.cursor_id = stmt_id as i16;
+        self.finish_result_set(&mut rs);
+        Ok(QueryStream::new(self, rs, stmt_id))
+    }
+
+    /// Parameterized variant of [`Client::query_stream`].
+    pub async fn query_stream_with_params(
+        &mut self,
+        sql: &str,
+        params: &[&dyn dameng_types::ToDmValue],
+    ) -> Result<QueryStream<'_>> {
+        let bind_params: Vec<dameng_protocol::message::BindParam> =
+            params.iter().map(|p| to_bind_param(*p)).collect();
+        let (stmt_id, mut rs) = if bind_params.is_empty() {
+            self.exec_select_direct(sql).await?
+        } else {
+            self.bind_select(&bind_params, sql).await?
+        };
+        rs.cursor_id = stmt_id as i16;
+        self.finish_result_set(&mut rs);
+        Ok(QueryStream::new(self, rs, stmt_id))
     }
 
     /// Stream LOB data for off-row params (BLOB/CLOB > 2048 bytes).
@@ -1313,6 +1481,38 @@ impl Client {
     }
 
     async fn query_inner(&mut self, sql: &str) -> Result<ResultSet> {
+        let (stmt_id, mut rs) = self.exec_select_direct(sql).await?;
+        // The initial response only carries the first batch (~100 rows);
+        // keep FETCHing until the server returns an empty batch.
+        rs.cursor_id = stmt_id as i16;
+        if let Err(e) = self.fetch_all_batches(&mut rs).await {
+            // The handle may be in an undefined state after a mid-stream
+            // failure — release it instead of pooling.
+            let _ = self.free_statement_inner(stmt_id).await;
+            return Err(e);
+        }
+        self.finish_result_set(&mut rs);
+        rs.more_results = self.more_results_pending;
+        if rs.more_results {
+            // Further result sets are pending on this statement: keep it
+            // busy until `next_result_set` drains it or the next statement
+            // abandons it.
+            self.multi_stmt = Some(stmt_id);
+        } else {
+            // Return the handle to the pool (go-dm stmtPool): the result is
+            // fully materialized, so the cursor is done; the next EXEC on
+            // this handle re-prepares it. No free frame — the server
+            // reclaims the statement at session end.
+            self.pooled_stmt = Some(stmt_id);
+        }
+        Ok(rs)
+    }
+
+    /// Direct-exec SELECT flow shared by `query_inner` and `query_stream`:
+    /// allocate/pool a statement → EXEC(5) with the SQL in the body → meta
+    /// (the first row batch arrives inline). The caller owns `stmt_id` and
+    /// decides between eager materialization and streaming.
+    async fn exec_select_direct(&mut self, sql: &str) -> Result<(u32, ResultSet)> {
         if !matches!(self.state, State::Ready) {
             return Err(Error::NotConnected);
         }
@@ -1348,36 +1548,14 @@ impl Client {
         let bytes = frame.encode_with_payload(&body);
         self.write_all(&bytes).await?;
 
-        let mut rs = match self.read_exec_response(true, &[]).await {
+        let rs = match self.read_exec_response(true, &[]).await {
             Ok(r) => r,
             Err(e) => {
                 let _ = self.free_statement_inner(stmt_id).await;
                 return Err(e);
             }
         };
-        // The initial response only carries the first batch (~100 rows);
-        // keep FETCHing until the server returns an empty batch.
-        rs.cursor_id = stmt_id as i16;
-        if let Err(e) = self.fetch_all_batches(&mut rs).await {
-            // The handle may be in an undefined state after a mid-stream
-            // failure — release it instead of pooling.
-            let _ = self.free_statement_inner(stmt_id).await;
-            return Err(e);
-        }
-        rs.more_results = self.more_results_pending;
-        if rs.more_results {
-            // Further result sets are pending on this statement: keep it
-            // busy until `next_result_set` drains it or the next statement
-            // abandons it.
-            self.multi_stmt = Some(stmt_id);
-        } else {
-            // Return the handle to the pool (go-dm stmtPool): the result is
-            // fully materialized, so the cursor is done; the next EXEC on
-            // this handle re-prepares it. No free frame — the server
-            // reclaims the statement at session end.
-            self.pooled_stmt = Some(stmt_id);
-        }
-        Ok(rs)
+        Ok((stmt_id, rs))
     }
 
     /// Call a stored procedure. Cursor OUT parameters — detected from the

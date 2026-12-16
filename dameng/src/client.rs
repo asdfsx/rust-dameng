@@ -32,6 +32,132 @@ fn in_row_cell(payload: Vec<u8>) -> Vec<u8> {
 /// Chunk-by-chunk reader over a LOB, created with [`Client::lob_chunks`].
 /// Each [`Iterator::next`] is one LOBREAD round trip yielding 32000 bytes
 /// (BLOB) or 16000 characters (CLOB, as UTF-8).
+/// Streaming row iterator: rows are delivered one at a time; each further
+/// batch is FETCHed only when the caller walks past the current one (go-dm
+/// `Rows.Next` semantics). Borrowing pattern — the iterator holds `&mut
+/// Client` (see [`Client::query_rows`]).
+///
+/// Rows honour the connect options (`columnNameCase`, `clobToBytes`,
+/// `max_rows`).
+pub struct QueryRows<'a> {
+    client: &'a mut Client,
+    rs: ResultSet,
+    stmt_id: u32,
+    /// Index of the next row to deliver.
+    pos: usize,
+    /// Server has no more rows (the cursor is drained).
+    exhausted: bool,
+    delivered: u64,
+}
+
+impl<'a> QueryRows<'a> {
+    fn new(client: &'a mut Client, rs: ResultSet, stmt_id: u32) -> Self {
+        Self { client, rs, stmt_id, pos: 0, exhausted: false, delivered: 0 }
+    }
+
+    /// Result-set column metadata (post `columnNameCase`).
+    pub fn columns(&self) -> &[dameng_protocol::Column] {
+        &self.rs.columns
+    }
+
+    /// Deliver the next row, FETCHing a new batch when the current one is
+    /// exhausted. `Ok(None)` = the result set is fully drained.
+    pub fn next(&mut self) -> Option<Result<Row>> {
+        if self.client.max_rows > 0 && self.delivered >= self.client.max_rows as u64 {
+            if let Err(e) = self.finish() {
+                return Some(Err(e));
+            }
+            return None;
+        }
+        if self.pos < self.rs.rows.len() {
+            let row = self.rs.rows[self.pos].clone();
+            self.pos += 1;
+            self.delivered += 1;
+            return Some(Ok(row));
+        }
+        if self.exhausted {
+            return None;
+        }
+        // Walked past the current batch: FETCH the next one. A statement
+        // whose result fit in the inline batch was freed by the server right
+        // after the EXEC response — its FETCH answers -2002 "unprepared",
+        // which means complete (the materializing path treats it the same).
+        let before = self.rs.rows.len();
+        match self.client.fetch_more(&mut self.rs, before, 0) {
+            Ok(_) => {}
+            Err(Error::ServerError(se))
+                if se.code == server_code::STATEMENT_NOT_PREPARED
+                    || se.code == server_code::RESULT_SET_END =>
+            {
+                self.exhausted = true;
+            }
+            Err(e) => {
+                let _ = self.client.free_statement(self.stmt_id);
+                return Some(Err(e));
+            }
+        }
+        if self.rs.rows.len() == before {
+            self.exhausted = true;
+        }
+        for row in &mut self.rs.rows[before..] {
+            row.clob_as_bytes = self.client.clob_to_bytes;
+        }
+        if self.exhausted {
+            if let Err(e) = self.finish() {
+                return Some(Err(e));
+            }
+            return None;
+        }
+        if self.pos < self.rs.rows.len() {
+            let row = self.rs.rows[self.pos].clone();
+            self.pos += 1;
+            self.delivered += 1;
+            Some(Ok(row))
+        } else {
+            self.exhausted = true;
+            if let Err(e) = self.finish() {
+                return Some(Err(e));
+            }
+            None
+        }
+    }
+
+    /// Statement lifecycle on drain: the sync driver has no stmtPool — free
+    /// the statement (matching `query_direct`), or mark it for deferred
+    /// abandonment when more result sets are pending.
+    fn finish(&mut self) -> Result<()> {
+        self.exhausted = true;
+        self.rs.more_results = self.client.more_results_pending;
+        if self.rs.more_results {
+            self.client.multi_stmt = Some(self.stmt_id);
+        } else {
+            self.client.free_statement(self.stmt_id)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for QueryRows<'_> {
+    fn drop(&mut self) {
+        // Drained iterators were already freed by `next`; abandoned
+        // mid-stream cursors are marked for the deferred
+        // `abandon_multi_results` on the client's next use (no I/O needed
+        // here for the common paths).
+        if self.exhausted {
+            return;
+        }
+        self.client.multi_stmt = Some(self.stmt_id);
+    }
+}
+
+impl Iterator for QueryRows<'_> {
+    type Item = Result<Row>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        QueryRows::next(self)
+    }
+}
+
 pub struct LobChunks<'a> {
     client: &'a mut Client,
     cursor: dameng_types::LobLocator,
@@ -968,6 +1094,34 @@ impl Client {
         }
         self.abandon_multi_results()?;
 
+        let (stmt_id, mut rs) = self.bind_select(params, sql, has_result_set)?;
+        if has_result_set {
+            // BIND_EXEC2 SELECT: FETCH uses the allocated statement id as the
+            // cursor; keep fetching until the server returns an empty batch
+            // (the initial response only carries the first ~100 rows).
+            self.fetch_all_batches(&mut rs)?;
+        rs.more_results = self.more_results_pending;
+            if rs.more_results {
+                self.multi_stmt = Some(stmt_id);
+            }
+        }
+
+        if self.auto_commit && !has_result_set {
+            self.do_commit()?;
+        }
+        Ok(rs)
+    }
+
+    /// Parameterized-SELECT flow shared by `do_prepare_execute` and
+    /// `query_rows_with_params`: prepare + BIND_EXEC2 with the row data
+    /// arriving inline. The caller owns `stmt_id` and decides between eager
+    /// materialization and streaming.
+    fn bind_select(
+        &mut self,
+        params: &[BindParam],
+        sql: &str,
+        has_result_set: bool,
+    ) -> Result<(u32, ResultSet)> {
         let (stmt_id, meta) = self.acquire_prepared(sql)?;
 
         let mut params = self.merge_server_params(params.to_vec(), &meta)?;
@@ -989,21 +1143,39 @@ impl Client {
 
         let mut rs = self.read_exec_response(has_result_set, &meta.columns)?;
         if has_result_set {
-            // BIND_EXEC2 SELECT: FETCH uses the allocated statement id as the
-            // cursor; keep fetching until the server returns an empty batch
-            // (the initial response only carries the first ~100 rows).
+            // BIND_EXEC2 SELECT: FETCH uses the allocated statement id as
+            // the cursor.
             rs.cursor_id = stmt_id as i16;
-            self.fetch_all_batches(&mut rs)?;
-        rs.more_results = self.more_results_pending;
-            if rs.more_results {
-                self.multi_stmt = Some(stmt_id);
-            }
         }
+        Ok((stmt_id, rs))
+    }
 
-        if self.auto_commit && !has_result_set {
-            self.do_commit()?;
-        }
-        Ok(rs)
+    /// Direct-exec SELECT shared by `query_direct` and `query_rows`:
+    /// allocate a statement → EXEC(5) → meta (the first row batch arrives
+    /// inline). The caller owns `stmt_id` and decides between eager
+    /// materialization and streaming. NOTE: the sync driver has no stmtPool
+    /// — the caller frees the statement when done materializing, and the
+    /// stream frees/abandons on drain or drop.
+    fn exec_select_direct(&mut self, sql: &str) -> Result<(u32, ResultSet)> {
+        self.abandon_multi_results()?;
+        let stmt_id = self.allocate_statement()?;
+        let mut opts = [0u8; 44];
+        opts[0] = if self.auto_commit { 1 } else { 0 }; // autoCommit
+        opts[1] = 1; // direct execute (non-parameterized)
+        opts[3] = 1;
+        let effective_max_rows = if self.max_rows > 0 { self.max_rows } else { i64::MAX };
+        opts[7..15].copy_from_slice(&effective_max_rows.to_le_bytes()); // maxRows
+        opts[18] = 0; // isBdtaRS: off — go-dm only enables it when the login
+                      // response advertises it, JDBC never sends it, and with
+                      // it on the server rejects LOB_SETDATA on fetched
+                      // locators with -2201
+        let mut body = sql.as_bytes().to_vec();
+        body.push(0);
+        let mut frame = Frame::new(EXEC, stmt_id, body.len() as i32);
+        frame.header_area = opts;
+        self.write_all(&frame.encode_with_payload(&body))?;
+        let rs = self.read_exec_response(true, &[])?;
+        Ok((stmt_id, rs))
     }
 
     /// Fetch remaining batches until the server returns an empty one.
@@ -1695,33 +1867,52 @@ impl Client {
         self.do_prepare_execute(&[], sql, true)
     }
 
+    /// Execute a SELECT and return a **streaming** row iterator (go-dm
+    /// `Rows.Next` semantics): the first row batch (~100 rows) arrives with
+    /// the EXEC response and is iterated with zero extra round trips; each
+    /// further batch is FETCHed only when the caller walks past it, so peak
+    /// memory stays at one batch instead of the whole result.
+    ///
+    /// Options apply: `max_rows` caps the delivered rows,
+    /// `columnNameCase`/`clobToBytes`/`lobMode` behave as in
+    /// [`Client::query`]. Dropping the iterator before exhausting it marks
+    /// the statement for deferred abandonment; exhausting it frees the
+    /// statement (the sync driver has no stmtPool).
+    pub fn query_rows(&mut self, sql: &str) -> Result<QueryRows<'_>> {
+        let (stmt_id, mut rs) = self.exec_select_direct(sql)?;
+        rs.cursor_id = stmt_id as i16;
+        self.finish_result_set(&mut rs);
+        Ok(QueryRows::new(self, rs, stmt_id))
+    }
+
+    /// Parameterized variant of [`Client::query_rows`].
+    pub fn query_rows_with_params(
+        &mut self,
+        sql: &str,
+        params: &[&dyn dameng_types::ToDmValue],
+    ) -> Result<QueryRows<'_>> {
+        let bind_params: Vec<BindParam> = params.iter().map(|p| to_bind_param(*p)).collect();
+        let (stmt_id, mut rs) = if bind_params.is_empty() {
+            self.exec_select_direct(sql)?
+        } else {
+            self.bind_select(&bind_params, sql, true)?
+        };
+        rs.cursor_id = stmt_id as i16;
+        self.finish_result_set(&mut rs);
+        Ok(QueryRows::new(self, rs, stmt_id))
+    }
+
     /// Direct-exec SELECT (dm-pure flow): allocate a statement, EXEC(5)
     /// carrying the SQL in the body with direct-execute opts, then FETCH
     /// loop. BIND_EXEC2 result sets are not FETCH-addressable on DM8
     /// 8.1.2.x, so parameter-less SELECTs must take this path.
     fn query_direct(&mut self, sql: &str) -> Result<ResultSet> {
-        self.abandon_multi_results()?;
-        let stmt_id = self.allocate_statement()?;
-        let mut opts = [0u8; 44];
-        opts[0] = if self.auto_commit { 1 } else { 0 }; // autoCommit
-        opts[1] = 1; // direct execute (non-parameterized)
-        opts[3] = 1;
-        let effective_max_rows = if self.max_rows > 0 { self.max_rows } else { i64::MAX };
-        opts[7..15].copy_from_slice(&effective_max_rows.to_le_bytes()); // maxRows
-        opts[18] = 0; // isBdtaRS: off — go-dm only enables it when the login
-                      // response advertises it, JDBC never sends it, and with
-                      // it on the server rejects LOB_SETDATA on fetched
-                      // locators with -2201
-        let mut body = sql.as_bytes().to_vec();
-        body.push(0);
-        let mut frame = Frame::new(EXEC, stmt_id, body.len() as i32);
-        frame.header_area = opts;
-        self.write_all(&frame.encode_with_payload(&body))?;
-        let mut rs = self.read_exec_response(true, &[])?;
+        let (stmt_id, mut rs) = self.exec_select_direct(sql)?;
         // The initial response only carries the first batch (~100 rows);
         // keep FETCHing until the server returns an empty batch.
         rs.cursor_id = stmt_id as i16;
         self.fetch_all_batches(&mut rs)?;
+        self.finish_result_set(&mut rs);
         rs.more_results = self.more_results_pending;
         if rs.more_results {
             // Further result sets are pending: keep the statement until

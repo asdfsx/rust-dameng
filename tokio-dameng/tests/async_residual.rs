@@ -1007,6 +1007,77 @@ fn lob_inplace_write_refuses_by_default() {
 }
 
 /// The optimistic in-place write flow
+/// #9 streaming Rows API (tokio): 150 rows (> one inline batch) stream row
+/// by row across the FETCH boundary; `max_rows` caps delivery; an abandoned
+/// stream defers its cursor and the next query still works.
+#[test]
+fn query_stream_streams_and_caps() {
+    let Some(rt) = gated_rt() else { return };
+    rt.block_on(async move {
+        let mut c = connect().await.expect("connect");
+        c.execute("DROP TABLE DM_RT_STRM").await.ok();
+        c.execute("CREATE TABLE DM_RT_STRM (ID INT)").await.expect("create");
+        for i in 0..150 {
+            c.execute_with_params("INSERT INTO DM_RT_STRM VALUES (?)", &[&i]).await.expect("insert");
+        }
+        c.commit().await.expect("commit");
+
+        let opts = tokio_dameng::config::ConnectOptions::new(
+            &env("DM_HOST", "127.0.0.1"),
+            env("DM_PORT", "5236").parse().unwrap_or(5236),
+            &env("DM_USER", "SYSDBA"),
+            &env("DM_PASS", "SYSDBA001"),
+        )
+        .max_rows(10)
+        .column_name_case(tokio_dameng::config::ColumnNameCase::Upper);
+        let mut c = Client::connect_with(&opts).await.expect("connect");
+
+        let mut rows = c.query_stream("SELECT ID FROM DM_RT_STRM ORDER BY ID").await.expect("stream");
+        assert_eq!(rows.columns()[0].name, "ID", "columnNameCase=upper");
+        let mut seen = Vec::new();
+        while let Some(r) = rows.next().await.expect("row") {
+            seen.push(r.get_i32(0).expect("id"));
+        }
+        assert_eq!(seen.len(), 10, "max_rows caps the stream");
+        assert_eq!(seen[0], 0);
+        drop(rows);
+
+        // without the cap: all 150 rows stream across the batch boundary
+        let mut c = Client::connect_with(
+            &tokio_dameng::config::ConnectOptions::new(
+                &env("DM_HOST", "127.0.0.1"),
+                env("DM_PORT", "5236").parse().unwrap_or(5236),
+                &env("DM_USER", "SYSDBA"),
+                &env("DM_PASS", "SYSDBA001"),
+            )
+            .column_name_case(tokio_dameng::config::ColumnNameCase::Upper),
+        )
+        .await
+        .expect("connect");
+        let mut rows = c.query_stream("SELECT ID FROM DM_RT_STRM ORDER BY ID").await.expect("stream");
+        let mut count = 0usize;
+        let mut last = -1i32;
+        while let Some(r) = rows.next().await.expect("row") {
+            let id = r.get_i32(0).expect("id");
+            assert_eq!(id, count as i32, "streaming order");
+            last = id;
+            count += 1;
+        }
+        assert_eq!(count, 150, "all rows stream across batch boundaries");
+        assert_eq!(last, 149);
+        drop(rows);
+
+        // abandoned mid-stream: the next query on the same client still works
+        let mut rows = c.query_stream("SELECT ID FROM DM_RT_STRM ORDER BY ID").await.expect("stream");
+        let _ = rows.next().await;
+        drop(rows);
+        let rs = c.query("SELECT COUNT(*) FROM DM_RT_STRM").await.expect("query after abandon");
+        assert_eq!(rs.rows.len(), 1);
+
+        c.execute("DROP TABLE DM_RT_STRM").await.ok();
+        c.commit().await.ok();
+    });
+}
 /// #10/#15: connect options with wire/client behaviour (tokio mirror).
 #[test]
 fn connect_options_max_rows_name_case_clob_bytes() {
