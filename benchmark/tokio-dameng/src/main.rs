@@ -6,9 +6,9 @@ use std::time::Instant;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pass = std::env::var("DM_PASS").unwrap_or_else(|_| "SYSDBA001".into());
-    let opts = ConnectOptions::new("127.0.0.1", 5236, "SYSDBA", &pass)
-        .auto_commit(true)
-        .login_encrypt(true);
+    // 明文会话:与 dm-go/dm-pure 同条件。注:loginEncrypt=1 的 DES 会话
+    // 在本服务器上每查询开销约 8.8x(服务器逐帧加解密),见 README。
+    let opts = ConnectOptions::new("127.0.0.1", 5236, "SYSDBA", &pass).auto_commit(true);
     let mut c = Client::connect_with(&opts).await?;
 
     // A: 2000 single-row SELECT round trips

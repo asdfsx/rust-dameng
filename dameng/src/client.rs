@@ -2378,13 +2378,15 @@ impl Client {
         // CRC-32 mode (login response @48 == 1): append the 4-byte CRC-32
         // trailer after the body and grow the wire body length by 4
         // (go-dm dm_build_483/dm_build_484).
-        let data = if self.crc_enabled {
+        // CRC-32 mode appends a 4-byte trailer (copies the frame); the
+        // default XOR path passes the caller's buffer through unchanged.
+        if self.crc_enabled {
             let mut owned = data.to_vec();
             dameng_protocol::frame::append_crc32(&mut owned);
-            owned
-        } else {
-            data.to_vec()
-        };
+            let stream = self.stream.as_mut().ok_or(Error::NotConnected)?;
+            stream.write_all(&owned)?;
+            return Ok(());
+        }
         let stream = self.stream.as_mut().ok_or(Error::NotConnected)?;
 
         // Per-frame compression (Go a.go:63-135): decided by the negotiated
