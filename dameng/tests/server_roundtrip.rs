@@ -944,6 +944,34 @@ fn lob_inplace_write_refuses_by_default() {
 }
 
 /// The optimistic in-place write flow
+/// #11 EP failover: a multi-host DSN whose first endpoint is unreachable
+/// connects via the second; `loginMode` parses (DSN-order connect in v1).
+#[test]
+fn dsn_multi_host_fails_over_to_second_endpoint() {
+    if std::env::var("DM_TEST").is_err() {
+        eprintln!("skip: DM_TEST not set");
+        return;
+    }
+    let port = env("DM_PORT", "5236");
+    let host = env("DM_HOST", "127.0.0.1");
+    // first endpoint: an unreachable port on the loopback; second: the real server
+    let dsn = format!(
+        "dm://{}:{}@127.0.0.1:1,{}:{}/?loginMode=0",
+        env("DM_USER", "SYSDBA"),
+        env("DM_PASS", "SYSDBA001"),
+        host,
+        port
+    );
+    let opts = dameng::config::ConnectOptions::from_dsn(&dsn).expect("dsn");
+    assert_eq!(opts.hosts.len(), 2, "EP list parsed");
+    assert_eq!(opts.hosts[0].0, "127.0.0.1");
+    assert_eq!(opts.hosts[0].1, 1);
+    assert_eq!(opts.login_mode, 0);
+    let mut c = dameng::Client::connect_with(&opts).expect("failover connect");
+    let rs = c.query("SELECT 1 FROM DUAL").expect("query");
+    assert_eq!(rs.rows.len(), 1);
+}
+
 /// #9 streaming Rows API: 150 rows (> one inline batch) stream row by row,
 /// `max_rows` caps delivery, and an abandoned stream defers its cursor.
 #[test]

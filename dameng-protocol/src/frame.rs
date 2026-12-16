@@ -293,3 +293,90 @@ mod tests {
         assert_eq!(frame.body_len, 100);
     }
 }
+
+/// CRC-32 (IEEE 802.3 reflected, poly 0xEDB88320, init/xorout 0xFFFFFFFF) —
+/// the frame checksum the server uses when the login response negotiates CRC
+/// mode (login response header @48 == 1; go-dm zq.go:2831 dm_build_486, a
+/// slicing-by-8 implementation of the same polynomial).
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+/// Append the 4-byte CRC-32 trailer to an encoded frame in CRC mode:
+/// the wire body length field grows by 4 (go-dm dm_build_484 subtracts it
+/// back when reading) and the trailer covers frame[0..64+body_len].
+pub fn append_crc32(frame: &mut Vec<u8>) {
+    // patch the wire body length FIRST (+4 for the trailer itself), then
+    // compute the CRC over the final frame bytes
+    let body_len = u32::from_le_bytes(frame[6..10].try_into().unwrap()) + 4;
+    frame[6..10].copy_from_slice(&body_len.to_le_bytes());
+    let crc = crc32_ieee(frame);
+    frame.extend_from_slice(&crc.to_le_bytes());
+}
+
+/// Validate + strip the CRC trailer of an incoming CRC-mode frame.
+/// Returns the body payload (without the 4-byte trailer).
+pub fn strip_crc32(frame: &[u8]) -> Result<&[u8]> {
+    if frame.len() < FRAME_HEADER_SIZE + 4 {
+        return Err(crate::error::Error::Incomplete);
+    }
+    let (data, trailer) = frame.split_at(frame.len() - 4);
+    let expected = u32::from_le_bytes(trailer.try_into().unwrap());
+    let calc = crc32_ieee(data);
+    if expected != calc {
+        return Err(crate::error::Error::DecodeError(format!(
+            "frame CRC-32 mismatch: expected {expected:#010x}, calculated {calc:#010x}"
+        )));
+    }
+    Ok(&data[FRAME_HEADER_SIZE..])
+}
+
+#[cfg(test)]
+mod crc_tests {
+    use super::*;
+
+    #[test]
+    fn crc32_known_vectors() {
+        // canonical check value for "123456789"
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32_ieee(b""), 0x0000_0000);
+    }
+
+    #[test]
+    fn crc_append_strip_roundtrip() {
+        let mut frame = vec![0u8; 64];
+        frame[4] = 91;
+        let body = b"hello world";
+        frame[6..10].copy_from_slice(&(body.len() as u32).to_le_bytes());
+        frame.extend_from_slice(body);
+        let before = frame.clone();
+        append_crc32(&mut frame);
+        assert_eq!(frame.len(), 64 + body.len() + 4);
+        // body_len field grew by 4
+        assert_eq!(
+            u32::from_le_bytes(frame[6..10].try_into().unwrap()),
+            (body.len() + 4) as u32
+        );
+        let payload = strip_crc32(&frame).unwrap();
+        assert_eq!(payload, &before[64..]);
+    }
+
+    #[test]
+    fn crc_strip_rejects_corruption() {
+        let mut frame = vec![0u8; 64];
+        frame[6..10].copy_from_slice(&4u32.to_le_bytes());
+        frame.extend_from_slice(b"abcd");
+        append_crc32(&mut frame);
+        let last = frame.len() - 1;
+        frame[last] ^= 0xFF;
+        assert!(strip_crc32(&frame).is_err());
+    }
+}

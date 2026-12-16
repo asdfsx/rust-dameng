@@ -1007,6 +1007,31 @@ fn lob_inplace_write_refuses_by_default() {
 }
 
 /// The optimistic in-place write flow
+/// #11 EP failover (tokio): unreachable first endpoint -> second endpoint.
+#[test]
+fn dsn_multi_host_fails_over_to_second_endpoint() {
+    if std::env::var("DM_TEST").is_err() {
+        eprintln!("skip: DM_TEST not set");
+        return;
+    }
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    rt.block_on(async move {
+        let dsn = format!(
+            "dm://{}:{}@127.0.0.1:1,{}:{}/?loginMode=0",
+            env("DM_USER", "SYSDBA"),
+            env("DM_PASS", "SYSDBA001"),
+            env("DM_HOST", "127.0.0.1"),
+            env("DM_PORT", "5236")
+        );
+        let opts = tokio_dameng::config::ConnectOptions::from_dsn(&dsn).expect("dsn");
+        assert_eq!(opts.hosts.len(), 2);
+        assert_eq!(opts.login_mode, 0);
+        let mut c = Client::connect_with(&opts).await.expect("failover connect");
+        let rs = c.query("SELECT 1 FROM DUAL").await.expect("query");
+        assert_eq!(rs.rows.len(), 1);
+    });
+}
+
 /// #9 streaming Rows API (tokio): 150 rows (> one inline batch) stream row
 /// by row across the FETCH boundary; `max_rows` caps delivery; an abandoned
 /// stream defers its cursor and the next query still works.

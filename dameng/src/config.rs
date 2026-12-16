@@ -21,10 +21,14 @@ pub enum ColumnNameCase {
 /// Connection configuration options for Dameng database.
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
-    /// Database host (required).
+    /// Database host (required). The first of `hosts`.
     pub host: String,
-    /// Database port (default: 5236).
+    /// Database port (default: 5236). The first of `hosts`.
     pub port: u16,
+    /// Endpoint list for connect-time failover (go-dm EP 组): the DSN
+    /// authority may carry `host1:port1,host2:port2,...`. `hosts[0]` mirrors
+    /// `host`/`port`.
+    pub hosts: Vec<(String, u16)>,
     /// Username (required).
     pub username: String,
     /// Password (required).
@@ -83,6 +87,12 @@ pub struct ConnectOptions {
     pub max_rows: i64,
     /// Return in-row CLOB values as bytes instead of text.
     pub clob_to_bytes: bool,
+    /// Login mode for EP groups (go-dm `loginMode`): 0 = primary-first,
+    /// 1 = primary-only, 2 = standby-only, 3 = standby-first,
+    /// 4 = normal-first (default). v1 connects in DSN order — the
+    /// mode-based sort needs the per-endpoint login status, which is
+    /// only known after connecting.
+    pub login_mode: u8,
     /// Opt-in for in-place LOB writes (`write_lob`/`truncate_lob`).
     ///
     /// The LOBSETDATA/LOBTRUNCATE frames match the official JDBC driver
@@ -101,6 +111,7 @@ impl ConnectOptions {
         Self {
             host: host.to_string(),
             port,
+            hosts: vec![(host.to_string(), port)],
             username: username.to_string(),
             password: password.to_string(),
             charset: None,
@@ -124,6 +135,7 @@ impl ConnectOptions {
             compatible_mode: 0,
             max_rows: 0,
             clob_to_bytes: false,
+            login_mode: 4,
             lob_inplace_write: false,
         }
     }
@@ -320,15 +332,27 @@ impl ConnectOptions {
             (hostport, None)
         };
 
-        // Parse host:port
-        let (host, port) = if let Some((h, p)) = hostport.rsplit_once(':') {
-            match p.parse::<u16>() {
-                Ok(port) => (h, port),
-                Err(_) => (hostport, 5236),
+        // Parse host:port — the authority may carry an EP list for
+        // connect-time failover: `host1:port1,host2:port2,...` (go-dm EP 组).
+        // Each entry without a port defaults to 5236.
+        let mut hosts: Vec<(String, u16)> = Vec::new();
+        for ep in hostport.split(',') {
+            let (h, port) = if let Some((h, p)) = ep.rsplit_once(':') {
+                match p.parse::<u16>() {
+                    Ok(port) => (h.to_string(), port),
+                    Err(_) => (ep.to_string(), 5236),
+                }
+            } else {
+                (ep.to_string(), 5236)
+            };
+            if !h.is_empty() {
+                hosts.push((h, port));
             }
-        } else {
-            (hostport, 5236)
-        };
+        }
+        if hosts.is_empty() {
+            return Err(Error::ConfigError("invalid DSN: missing host".to_string()));
+        }
+        let (host, port) = hosts[0].clone();
 
         if host.is_empty() {
             return Err(Error::ConfigError("invalid DSN: missing host".to_string()));
@@ -345,7 +369,9 @@ impl ConnectOptions {
             ("", "")
         };
 
-        let mut opts = ConnectOptions::new(host, port, username, password);
+        let mut opts = ConnectOptions::new(&host, port, username, password);
+        // EP list for connect-time failover (single host = list of one)
+        opts.hosts = hosts;
 
         // Apply schema from URL path (if present)
         if let Some(sc) = schema {
@@ -432,6 +458,13 @@ impl ConnectOptions {
         }
         if let Some(cb) = query_params.get("clobToBytes") {
             opts.clob_to_bytes = matches!(cb.as_str(), "1" | "true");
+        }
+        if let Some(lm) = query_params.get("loginMode") {
+            if let Ok(v) = lm.parse::<u8>() {
+                if v <= 4 {
+                    opts.login_mode = v;
+                }
+            }
         }
         if let Some(lm) = query_params.get("lobMode").or_else(|| query_params.get("lob_mode")) {
             opts.lob_mode = match lm.as_str() {

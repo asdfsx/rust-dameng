@@ -28,8 +28,8 @@
 | # | 差距 | go-dm | 状态 |
 |---|---|---|---|
 | 10 | 连接选项缺：`appName/osName`、`sessionTimeout`（服务端超时）、`columnNameCase`、`compatibleMode`、`maxRows`、`clobToBytes`、`continueBatchOnError/batchType` | 全部 DSN 可配 | **已修复**（appName/osName/sessionTimeout/columnNameCase/compatibleMode/maxRows/clobToBytes 全部接入：登录体第三串即 appName——此前的"分隔符"就是空 appName；sessionTimeout 走登录头 @35..39；maxRows 进 EXEC opts @27..35 + FETCH 截断；columnNameCase/clobToBytes 为客户端后处理。`continueBatchOnError/batchType` 随 executeBatch 功能将来一并做） |
-| 11 | 高可用：EP 组、`loginMode` 主备排序、故障转移、`driverReconnect`、读写分离 | 完整（`x.go`/`y.go`/`zf.go`/`zg.go`） | 待讨论 |
-| 12 | 安全：Kerberos、UKey、第三方密码卡插件、通信加密 + CRC-32 登录 | 支持 | 待讨论 |
+| 11 | 高可用：EP 组、`loginMode` 主备排序、故障转移、`driverReconnect`、读写分离 | 完整（`x.go`/`y.go`/`zf.go`/`zg.go`） | **部分已修复**（多主机 DSN（EP 组，`host1:port1,host2:port2,...`）+ 连接级故障转移按序尝试 + `loginMode` 选项；mode-based 排序与读写分离需要主备环境/登录应答中的模式字段，暂缓；中途自动重连暂缓） |
+| 12 | 安全：Kerberos、UKey、第三方密码卡插件、通信加密 + CRC-32 登录 | 支持 | **部分完成**（TLS 通信加密已有 connect_ssl；CRC-32 帧校验已实现：算法 = 标准 IEEE CRC-32、4 字节尾、覆盖 [0,64+body]，协商位 = 登录应答 @48==1（go-dm Dm_build_933）——需服务器启用，本测试实例未启用故离线单测覆盖；Kerberos/UKey/密码卡按决策放弃——需 KDC/硬件，无法本地测试） |
 | 13 | 生态：无真正的 sqlx/deadpool/bb8 适配（`sqlx/` 目录只是辅助类型）；无 ORM 集成 | 自带 gorm dialect | 待讨论 |
 
 ## P3 小项

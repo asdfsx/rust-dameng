@@ -535,6 +535,9 @@ pub struct Client {
     pub(crate) app_name: Option<String>,
     pub(crate) os_name: Option<String>,
     pub(crate) session_timeout: i32,
+    /// CRC-32 frame checksum mode — negotiated by the login response header
+    /// (@48 == 1; go-dm zq.go:2831). Off on servers that don't enable it.
+    pub(crate) crc_enabled: bool,
     /// Opt-in gate for in-place LOB writes (write_lob/truncate_lob). The
     /// frames are JDBC-verified but the server misapplies them from a Rust
     /// session (LOB emptied / row deleted), so the safe default is refusal.
@@ -644,6 +647,7 @@ impl Client {
             app_name: None,
             os_name: None,
             session_timeout: 0,
+            crc_enabled: false,
             long_lob: true,
             lob_inplace_write: false,
             column_name_case: crate::config::ColumnNameCase::Natural,
@@ -746,7 +750,12 @@ impl Client {
             };
 
         self.send_login(username, password, session_key)?;
-        let (login_resp, _login_frame_area) = self.read_login_response()?;
+        let (login_resp, login_frame_area) = self.read_login_response()?;
+        // CRC-32 negotiation: login response header @48 == 1 enables the
+        // 4-byte CRC-32 frame trailer for every following frame
+        // (go-dm zq.go:2831 reads the same field).
+        self.crc_enabled =
+            u32::from_le_bytes(login_frame_area[28..32].try_into().unwrap()) == 1;
         // Session encoding comes from the STARTUP response, not the login one.
         self.server_encoding = startup_encoding;
         // Database timezone was parsed from the LOGIN_RESPONSE header @40.
@@ -770,8 +779,17 @@ impl Client {
     /// Convenience method that creates a Client from ConnectOptions
     /// and connects to the server in one call.
     pub fn connect_with(opts: &crate::config::ConnectOptions) -> Result<Self> {
-        let mut client = Self::new(&opts.host, opts.port);
-        client.auto_commit = opts.auto_commit;
+        // EP failover (go-dm EP 组): try each endpoint in DSN order; the
+        // first successful login wins.
+        let hosts = if opts.hosts.len() > 1 {
+            opts.hosts.as_slice()
+        } else {
+            &[(opts.host.clone(), opts.port)]
+        };
+        let mut last_err: Option<Error> = None;
+        for (host, port) in hosts {
+            let mut client = Self::new(host, *port);
+            client.auto_commit = opts.auto_commit;
         client.lob_mode = opts.lob_mode;
         client.isolation_level = opts.isolation_level;
         client.read_timeout = opts.read_timeout;
@@ -794,12 +812,21 @@ impl Client {
             // (applied inside connect() via custom stream creation)
         }
 
-        if opts.ssl {
-            client.connect_ssl(&opts.username, &opts.password)?;
-        } else {
-            client.connect(&opts.username, &opts.password)?;
+            let attempt = if opts.ssl {
+                client.connect_ssl(&opts.username, &opts.password)
+            } else {
+                client.connect(&opts.username, &opts.password)
+            };
+            match attempt {
+                Ok(()) => return Ok(client),
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
         }
-        Ok(client)
+        Err(last_err.unwrap_or_else(|| Error::ConnectionFailed(
+            "no endpoints configured".to_string(),
+        )))
     }
 
     /// Connect using a DSN string.
@@ -2289,10 +2316,18 @@ impl Client {
             if self.rx_buf.len() >= FRAME_HEADER_SIZE {
                 match Frame::parse_peek(&self.rx_buf) {
                     Ok(frame) => {
-                        let total = FRAME_HEADER_SIZE + frame.body_len.max(0) as usize;
-                        if self.rx_buf.len() >= total {
+                        let mut total = FRAME_HEADER_SIZE + frame.body_len.max(0) as usize;
+                        // CRC-32 mode: the wire body length includes the
+                        // 4-byte trailer — validate and strip it.
+                        if self.crc_enabled {
+                            total = total.saturating_sub(4);
+                            let frame_bytes = &self.rx_buf[..total];
+                            dameng_protocol::frame::strip_crc32(frame_bytes)?;
+                        }
+                        let wire_total = FRAME_HEADER_SIZE + frame.body_len.max(0) as usize;
+                        if self.rx_buf.len() >= wire_total {
                             let payload = self.rx_buf[FRAME_HEADER_SIZE..total].to_vec();
-                            self.rx_buf.advance(total);
+                            self.rx_buf.advance(wire_total);
                             if frame.compress_flag == 1 && frame.body_len > 0 {
                                 let raw = dameng_protocol::compress::decompress_body(
                                     &payload,
@@ -2340,6 +2375,16 @@ impl Client {
 
     /// Write data to the stream.
     fn write_all(&mut self, data: &[u8]) -> Result<()> {
+        // CRC-32 mode (login response @48 == 1): append the 4-byte CRC-32
+        // trailer after the body and grow the wire body length by 4
+        // (go-dm dm_build_483/dm_build_484).
+        let data = if self.crc_enabled {
+            let mut owned = data.to_vec();
+            dameng_protocol::frame::append_crc32(&mut owned);
+            owned
+        } else {
+            data.to_vec()
+        };
         let stream = self.stream.as_mut().ok_or(Error::NotConnected)?;
 
         // Per-frame compression (Go a.go:63-135): decided by the negotiated

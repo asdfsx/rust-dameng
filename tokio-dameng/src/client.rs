@@ -569,6 +569,9 @@ pub struct Client {
     pub(crate) app_name: Option<String>,
     pub(crate) os_name: Option<String>,
     pub(crate) session_timeout: i32,
+    /// CRC-32 frame checksum mode — negotiated by the login response header
+    /// (@48 == 1; go-dm zq.go:2831). Off on servers that don't enable it.
+    pub(crate) crc_enabled: bool,
     /// Long-LOB addressing (LOB_SETDATA/LOBTRUNCATE field widths). Selected
     /// by the login negotiation; the JDBC driver always declares it (see
     /// `longLobFlag`), go-dm's default sessions use the short variant.
@@ -625,6 +628,7 @@ impl Client {
             app_name: None,
             os_name: None,
             session_timeout: 0,
+            crc_enabled: false,
             pstmt_cache: std::collections::HashMap::new(),
             pstmt_order: std::collections::VecDeque::new(),
         }
@@ -753,7 +757,11 @@ impl Client {
             };
 
         self.send_login(username, password, session_key.clone()).await?;
-        let (login_resp, _area) = self.read_login_response().await?;
+        let (login_resp, area) = self.read_login_response().await?;
+        // CRC-32 negotiation: login response header @48 == 1 enables the
+        // 4-byte CRC-32 frame trailer for every following frame
+        // (go-dm zq.go:2831 reads the same field).
+        self.crc_enabled = u32::from_le_bytes(area[28..32].try_into().unwrap()) == 1;
         // Session encoding comes from the STARTUP response, not the login one.
         self.server_encoding = startup_encoding;
         self.db_timezone = login_resp.db_timezone;
@@ -778,8 +786,19 @@ impl Client {
 
     /// Connect using a ConnectOptions configuration struct (async).
     pub async fn connect_with(opts: &crate::config::ConnectOptions) -> Result<Self> {
-        let mut client = Self::new(&opts.host, opts.port);
-        client.auto_commit = opts.auto_commit;
+        // EP failover (go-dm EP 组): try each endpoint in DSN order; the
+        // first successful login wins.
+        let hosts = if opts.hosts.len() > 1 {
+            opts.hosts.as_slice()
+        } else {
+            &[(opts.host.clone(), opts.port)]
+        };
+        let mut last_err: Option<crate::error::Error> = None;
+        for (host, port) in hosts {
+            let mut client = match Self::new(host, *port) {
+                c => c,
+            };
+            client.auto_commit = opts.auto_commit;
         client.lob_mode = opts.lob_mode;
         client.isolation_level = opts.isolation_level;
         client.compress_mode = opts.compress;
@@ -796,12 +815,24 @@ impl Client {
         client.os_name = opts.os_name.clone();
         client.session_timeout = opts.session_timeout;
 
-        if opts.ssl {
-            client.connect_ssl(&opts.username, &opts.password).await?;
-        } else {
-            client.connect(&opts.username, &opts.password).await?;
+            let last_host = host.clone();
+            let _ = last_host;
+            let attempt = if opts.ssl {
+                client.connect_ssl(&opts.username, &opts.password).await
+            } else {
+                client.connect(&opts.username, &opts.password).await
+            };
+            match attempt {
+                Ok(()) => return Ok(client),
+                Err(e) => {
+                    last_err = Some(e);
+                    // next endpoint
+                }
+            }
         }
-        Ok(client)
+        Err(last_err.unwrap_or_else(|| crate::error::Error::ConnectionFailed(
+            "no endpoints configured".to_string(),
+        )))
     }
 
     /// Connect using a DSN string (async).
@@ -2247,7 +2278,14 @@ impl Client {
             if self.rx_buf.len() >= FRAME_HEADER_SIZE {
                 match Frame::parse_peek(&self.rx_buf) {
                     Ok(frame) => {
-                        let total = FRAME_HEADER_SIZE + frame.body_len.max(0) as usize;
+                        let mut total = FRAME_HEADER_SIZE + frame.body_len.max(0) as usize;
+                        // CRC-32 mode: the wire body length includes the
+                        // 4-byte trailer — validate and strip it.
+                        if self.crc_enabled {
+                            total = total.saturating_sub(4);
+                            let frame_bytes = &self.rx_buf[..total];
+                            dameng_protocol::frame::strip_crc32(frame_bytes)?;
+                        }
                         if self.rx_buf.len() >= total {
                             let payload = self.rx_buf[FRAME_HEADER_SIZE..total].to_vec();
                             if frame.compress_flag == 1 && frame.body_len > 0 {
@@ -2255,10 +2293,12 @@ impl Client {
                                     &payload,
                                     self.compress_id,
                                 )?;
-                                self.rx_buf.advance(total);
+                                let wire_total = FRAME_HEADER_SIZE + frame.body_len.max(0) as usize;
+                                self.rx_buf.advance(wire_total);
                                 return Ok((frame, raw));
                             }
-                            self.rx_buf.advance(total);
+                            let wire_total = FRAME_HEADER_SIZE + frame.body_len.max(0) as usize;
+                            self.rx_buf.advance(wire_total);
                             return Ok((frame, payload));
                         }
                     }
@@ -2284,6 +2324,16 @@ impl Client {
     }
 
     async fn write_all(&mut self, data: &[u8]) -> Result<()> {
+        // CRC-32 mode (login response @48 == 1): append the 4-byte CRC-32
+        // trailer after the body and grow the wire body length by 4
+        // (go-dm dm_build_483/dm_build_484).
+        let data = if self.crc_enabled {
+            let mut owned = data.to_vec();
+            dameng_protocol::frame::append_crc32(&mut owned);
+            owned
+        } else {
+            data.to_vec()
+        };
         let stream = self.stream.as_mut().ok_or(Error::NotConnected)?;
 
         // Per-frame compression (Go a.go:63-135): decided by the negotiated
@@ -2317,7 +2367,7 @@ impl Client {
             }
         }
 
-        if let Err(e) = stream.write_all(data).await {
+        if let Err(e) = stream.write_all(&data).await {
             self.state = State::Closed;
             return Err(e.into());
         }
