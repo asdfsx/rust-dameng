@@ -814,6 +814,7 @@ impl Client {
         client.app_name = opts.app_name.clone();
         client.os_name = opts.os_name.clone();
         client.session_timeout = opts.session_timeout;
+        client.read_timeout = opts.read_timeout;
 
             let last_host = host.clone();
             let _ = last_host;

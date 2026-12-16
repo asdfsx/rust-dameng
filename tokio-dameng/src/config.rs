@@ -93,6 +93,10 @@ pub struct ConnectOptions {
     /// mode-based sort needs the per-endpoint login status, which is
     /// only known after connecting.
     pub login_mode: u8,
+    /// Per-read timeout: each frame read fails if the server doesn't deliver
+    /// a complete frame within this window (connection destroyed on timeout).
+    /// Default 30s. (sync crate parity — was missing on tokio.)
+    pub read_timeout: std::time::Duration,
     /// Opt-in for in-place LOB writes (`write_lob`/`truncate_lob`).
     ///
     /// The LOBSETDATA/LOBTRUNCATE frames match the official JDBC driver
@@ -135,6 +139,7 @@ impl ConnectOptions {
             max_rows: 0,
             clob_to_bytes: false,
             login_mode: 4,
+            read_timeout: std::time::Duration::from_secs(30),
             lob_inplace_write: false,
         }
     }
@@ -451,6 +456,11 @@ impl ConnectOptions {
         }
         if let Some(cb) = query_params.get("clobToBytes") {
             opts.clob_to_bytes = matches!(cb.as_str(), "1" | "true");
+        }
+        if let Some(rt) = query_params.get("readTimeout") {
+            if let Ok(v) = rt.parse::<u64>() {
+                opts.read_timeout = std::time::Duration::from_secs(v);
+            }
         }
         if let Some(lm) = query_params.get("loginMode") {
             if let Ok(v) = lm.parse::<u8>() {
