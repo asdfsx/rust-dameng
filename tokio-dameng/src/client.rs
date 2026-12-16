@@ -2255,12 +2255,12 @@ impl Client {
             } else {
                 data.to_vec()
             };
-            // Short-variant frame position is 0-based (go-dm dm_build_217
-            // sends pos-1); long-variant is 1-based (JDBC setBytes(2) sends 2).
-            let base = if self.long_lob { 1 } else { 0 };
+            // The frame position field is 0-based — confirmed twice: go-dm
+            // dm_build_217 sends pos-1, and live DmJdbcDriver8 frames send
+            // position=1 for setBytes(2) (an earlier 1-based reading came
+            // from a transcription typo in a hand-built reference frame).
             let mut position = i64::try_from(offset)
-                .map_err(|_| Error::DecodeError("LOB offset out of range".to_string()))?
-                + base;
+                .map_err(|_| Error::DecodeError("LOB offset out of range".to_string()))?;
             let mut cursor = locator.clone();
             cursor.init_cursor();
             let mut written = 0u64;
