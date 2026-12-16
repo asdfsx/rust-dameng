@@ -38,7 +38,7 @@
 |---|---|---|
 | 14 | `log` 仅 3 处调用点，无 SQL 日志/慢 SQL 统计；无 i18n | 待讨论 |
 | 15 | 列 `baseName` 已请求但在 `Column` 中丢弃；`fetch_more` 的 prefetch 字节参数被忽略 | 待讨论 |
-| 16 | **dameng-types 4 个测试陈旧**：断言用旧类型码（INT=4），实现已按 `zzn.go` 线上表（INT=7）修正 | 待讨论 |
+| 16 | **dameng-types 4 个测试陈旧**：断言用旧类型码（INT=4），实现已按 `zzn.go` 线上表（INT=7）修正 | **已修复**（断言已对齐线上类型码） |
 | 17 | **sync crate 预存在失败**：`blob_roundtrip_returns_inserted_bytes`（BLOB 回读全 0）、`stmt_cache_reuses_prepared_statements`（相同 SQL 缓存条目数 ≠ 1） | **已修复**（根因见下） |
 | 18 | **空结果集伪造出一行全 NULL 的垃圾行**（表现为 `get::<T>` 报 `column is NULL`，`async_query` 示例因此失败）；参数化空结果还会卡满 30s 读超时 | **已修复** |
 
