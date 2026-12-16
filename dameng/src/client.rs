@@ -1133,9 +1133,10 @@ impl Client {
             }
         }
 
-        if self.auto_commit && !has_result_set {
-            self.do_commit()?;
-        }
+        // BIND_EXEC2 carries auto_commit=1 — the server commits at the end
+        // of the statement; an explicit COMMIT here doubles every DML round
+        // trip (dm-go relies on the flag the same way).
+        let _ = has_result_set;
         Ok(rs)
     }
 
@@ -1556,12 +1557,9 @@ impl Client {
 
         let rs = self.read_exec_response(false, &[])?;
 
-        // DM server doesn't auto-commit by default. When auto_commit is
-        // true, send a COMMIT after each statement to match the expected
-        // behavior.
-        if self.auto_commit {
-            self.do_commit()?;
-        }
+        // auto_commit is carried in the BIND_EXEC2 flag byte — the server
+        // commits at the end of the statement; no separate COMMIT message.
+
 
         Ok(rs.total_row_count)
     }

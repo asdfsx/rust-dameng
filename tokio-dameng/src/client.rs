@@ -1191,10 +1191,9 @@ impl Client {
 
         let rs = self.read_exec_response(false, &[]).await?;
 
-        if self.auto_commit {
-            self.do_commit().await?;
-        }
-
+        // The BIND_EXEC2 carries auto_commit=1 — the server commits at the
+        // end of the statement; a separate COMMIT here would double every
+        // DML round trip (dm-go relies on the flag the same way).
         Ok(rs.total_row_count)
     }
 
@@ -1240,10 +1239,8 @@ impl Client {
 
         let rs = self.read_exec_response(false, &[]).await?;
 
-        if self.auto_commit {
-            self.do_commit().await?;
-        }
-
+        // auto_commit is carried in the BIND_EXEC2 flag byte — the server
+        // commits; no separate COMMIT message (see do_execute_dml_with_params).
         if rs.last_insert_id != 0 {
             self.last_insert_id = rs.last_insert_id;
         }

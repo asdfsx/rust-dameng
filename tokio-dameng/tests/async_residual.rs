@@ -1228,3 +1228,47 @@ fn lob_mode_fetch_all_materializes_cells() {
         );
     });
 }
+
+// ─── auto-commit durability (BIND_EXEC2 flag, no explicit COMMIT) ───────────
+
+/// DML under auto_commit=true commits server-side via the BIND_EXEC2 flag
+/// byte: rows must be durably visible from a NEW connection. Guards against
+/// reintroducing a silent lost-commit (the explicit per-DML COMMIT message
+/// was removed as a redundant round trip).
+#[tokio::test]
+async fn auto_commit_dml_durability_across_connections() {
+    if std::env::var("DM_TEST").is_err() {
+        return; // live test: skip silently
+    }
+    let mut c = connect().await.expect("connect");
+    c.execute("DROP TABLE DM_AC_DUR").await.ok();
+    c.execute("CREATE TABLE DM_AC_DUR (ID INT, V VARCHAR(20))")
+        .await
+        .expect("create");
+
+    for i in 0..5i32 {
+        let n = c
+            .execute_with_params("INSERT INTO DM_AC_DUR VALUES (?, ?)", &[&i, &"x".to_string()])
+            .await
+            .expect("insert");
+        assert_eq!(n, 1);
+    }
+    // also the no-params DML path (EXEC message auto_commit flag)
+    c.execute("INSERT INTO DM_AC_DUR VALUES (99, 'bare')")
+        .await
+        .expect("bare insert");
+    c.close().await.expect("close");
+
+    // fresh connection: everything must be durable
+    let mut c2 = connect().await.expect("reconnect");
+    let rs = c2.query("SELECT COUNT(*) FROM DM_AC_DUR").await.expect("count");
+    let n = rs
+        .iter_rows()
+        .next()
+        .expect("row")
+        .get::<i64>(0)
+        .expect("col");
+    assert_eq!(n, 6, "all auto-committed DML must be visible cross-connection");
+    c2.execute("DROP TABLE DM_AC_DUR").await.expect("drop");
+    c2.close().await.unwrap();
+}
