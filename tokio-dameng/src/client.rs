@@ -443,6 +443,17 @@ pub struct Client {
     /// frames are JDBC-verified but the server misapplies them from a Rust
     /// session (LOB emptied / row deleted), so the safe default is refusal.
     pub(crate) lob_inplace_write: bool,
+    /// Column-name casing for result-set metadata (go-dm `columnNameCase`).
+    pub(crate) column_name_case: crate::config::ColumnNameCase,
+    /// In-row CLOB cells return bytes instead of text.
+    pub(crate) clob_to_bytes: bool,
+    /// Maximum rows per result set (0 = unlimited).
+    pub(crate) max_rows: i64,
+    /// Compatibility mode (0 none, 1 oracle, 2 mysql).
+    pub(crate) compatible_mode: u8,
+    pub(crate) app_name: Option<String>,
+    pub(crate) os_name: Option<String>,
+    pub(crate) session_timeout: i32,
     /// Long-LOB addressing (LOB_SETDATA/LOBTRUNCATE field widths). Selected
     /// by the login negotiation; the JDBC driver always declares it (see
     /// `longLobFlag`), go-dm's default sessions use the short variant.
@@ -492,6 +503,13 @@ impl Client {
             login_encrypt: false,
             long_lob: true,
             lob_inplace_write: false,
+            column_name_case: crate::config::ColumnNameCase::Natural,
+            clob_to_bytes: false,
+            max_rows: 0,
+            compatible_mode: 0,
+            app_name: None,
+            os_name: None,
+            session_timeout: 0,
             pstmt_cache: std::collections::HashMap::new(),
             pstmt_order: std::collections::VecDeque::new(),
         }
@@ -655,6 +673,13 @@ impl Client {
         client.login_encrypt = opts.login_encrypt;
         client.long_lob = true; // JDBC long-LOB addressing (frames verified against DmJdbcDriver8)
         client.lob_inplace_write = opts.lob_inplace_write;
+        client.column_name_case = opts.column_name_case;
+        client.clob_to_bytes = opts.clob_to_bytes;
+        client.max_rows = opts.max_rows;
+        client.compatible_mode = opts.compatible_mode;
+        client.app_name = opts.app_name.clone();
+        client.os_name = opts.os_name.clone();
+        client.session_timeout = opts.session_timeout;
 
         if opts.ssl {
             client.connect_ssl(&opts.username, &opts.password).await?;
@@ -700,7 +725,12 @@ impl Client {
     }
 
     async fn send_login(&mut self, username: &str, password: &str, session_key: Option<Vec<u8>>) -> Result<()> {
-        let login = LoginMessage::new(username, password, &self.host);
+        let mut login = LoginMessage::new(username, password, &self.host);
+        login.app_name = self.app_name.clone().unwrap_or_default();
+        if let Some(os) = &self.os_name {
+            login.os_name = os.clone();
+        }
+        login.session_timeout = self.session_timeout;
         let client_tz: i16 = (chrono::Local::now().offset().local_minus_utc() / 60) as i16;
         let frame_data = match &session_key {
             Some(key) => login.encode_frame_des(&key8_from(&key), self.isolation_level, client_tz),
@@ -1008,7 +1038,8 @@ impl Client {
         self.stream_lob_params(stmt_id, &params).await?;
 
         let bind_params = self.clear_off_row_placeholders(&params);
-        let bind_exec2 = BindExec2Message::new(self.auto_commit, false, bind_params);
+        let mut bind_exec2 = BindExec2Message::new(self.auto_commit, false, bind_params);
+        bind_exec2.max_rows = if self.max_rows > 0 { self.max_rows } else { 0 };
         self.write_all(&bind_exec2.encode_frame(stmt_id)).await?;
 
         let rs = self.read_exec_response(false, &[]).await?;
@@ -1056,6 +1087,7 @@ impl Client {
             self.read_deferred_locators(row).await?;
         }
         let mut msg = BindExec2Message::new(self.auto_commit, false, Vec::new());
+        msg.max_rows = if self.max_rows > 0 { self.max_rows } else { 0 };
         msg.batch_rows = rows;
         self.write_all(&msg.encode_frame(stmt_id)).await?;
 
@@ -1228,7 +1260,8 @@ impl Client {
         self.stream_lob_params(stmt_id, params).await?;
 
         let bind_params = self.clear_off_row_placeholders(params);
-        let bind_exec2 = BindExec2Message::new(self.auto_commit, false, bind_params);
+        let mut bind_exec2 = BindExec2Message::new(self.auto_commit, false, bind_params);
+        bind_exec2.max_rows = if self.max_rows > 0 { self.max_rows } else { 0 };
         self.write_all(&bind_exec2.encode_frame(stmt_id)).await?;
 
         let rs = self.read_exec_response(false, &[]).await?;
@@ -1302,7 +1335,8 @@ impl Client {
         opts[0] = if self.auto_commit { 1 } else { 0 }; // autoCommit
         opts[1] = 1; // direct execute (non-parameterized)
         opts[3] = 1;
-        opts[7..15].copy_from_slice(&i64::MAX.to_le_bytes()); // maxRows
+        let effective_max_rows = if self.max_rows > 0 { self.max_rows } else { i64::MAX };
+        opts[7..15].copy_from_slice(&effective_max_rows.to_le_bytes()); // maxRows
         opts[18] = 0; // isBdtaRS: off — go-dm only enables it when the login
                       // response advertises it, JDBC never sends it, and with
                       // it on the server rejects LOB_SETDATA on fetched
@@ -1540,7 +1574,8 @@ impl Client {
         }
         self.stream_lob_params(stmt_id, &params).await?;
         let bind_params = self.clear_off_row_placeholders(&params);
-        let bind_exec2 = BindExec2Message::new(self.auto_commit, false, bind_params);
+        let mut bind_exec2 = BindExec2Message::new(self.auto_commit, false, bind_params);
+        bind_exec2.max_rows = if self.max_rows > 0 { self.max_rows } else { 0 };
         self.write_all(&bind_exec2.encode_frame(stmt_id)).await?;
 
         // The CALL's answer: OUT parameter values first, then — when a cursor
@@ -1608,7 +1643,7 @@ impl Client {
             // response — its FETCH then answers -2002 "unprepared". That
             // means the result is complete, not an error (dm-pure treats
             // retcodes 111/100 at the pagination boundary the same way).
-            match self.fetch_more_inner(rs, before, 65535).await {
+            match self.fetch_more_inner(rs, before, 0).await {
                 Ok(_) => {}
                 Err(Error::ServerError(se))
                     if se.code == server_code::STATEMENT_NOT_PREPARED
@@ -1622,11 +1657,39 @@ impl Client {
             if rs.rows.len() == before {
                 break;
             }
+            if self.max_rows > 0 && rs.rows.len() >= self.max_rows as usize {
+                break;
+            }
         }
         if self.lob_mode == dameng_types::LobMode::FetchAll {
             self.materialize_lobs(rs).await?;
         }
+        self.finish_result_set(rs);
         Ok(())
+    }
+
+    /// Post-fetch result-set fixups driven by connect options: column-name
+    /// casing (go-dm `columnNameCase`) and in-row CLOB cells as bytes
+    /// (`clobToBytes`).
+    fn finish_result_set(&self, rs: &mut ResultSet) {
+        match self.column_name_case {
+            crate::config::ColumnNameCase::Natural => {}
+            crate::config::ColumnNameCase::Upper => {
+                for col in &mut rs.columns {
+                    col.name = col.name.to_uppercase();
+                }
+            }
+            crate::config::ColumnNameCase::Lower => {
+                for col in &mut rs.columns {
+                    col.name = col.name.to_lowercase();
+                }
+            }
+        }
+        if self.clob_to_bytes {
+            for row in &mut rs.rows {
+                row.clob_as_bytes = true;
+            }
+        }
     }
 
     /// `LobMode::FetchAll`: read every out-of-row LOB of `rs` now, while the
@@ -1696,6 +1759,13 @@ impl Client {
         let start = start_row as i64;
         frame.header_area[0..8].copy_from_slice(&start.to_le_bytes());
         frame.header_area[8..16].copy_from_slice(&i64::MAX.to_le_bytes());
+        // Prefetch hint (go-dm dm_build_476 writes it at opts @18..22, clamped
+        // [32, 65536], only when it can compute a byte budget). 0/negative =
+        // omit, keeping the frame byte-identical to the verified capture.
+        let prefetch = _prefetch_bytes.clamp(32, 65536);
+        if _prefetch_bytes > 0 {
+            frame.header_area[18..22].copy_from_slice(&prefetch.to_le_bytes());
+        }
         let bytes = frame.encode_with_payload(&[]);
         self.write_all(&bytes).await?;
 

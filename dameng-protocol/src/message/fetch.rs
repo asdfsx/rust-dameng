@@ -383,6 +383,7 @@ mod tests {
             schema_name: String::new(),
             lob_tab_id: 0,
             lob_col_id: 0,
+            base_name: String::new(),
             type_desc: None,
         };
         let resp = FetchResponse::from_wire(&header, &payload, &[col], ServerEncoding::Utf8)

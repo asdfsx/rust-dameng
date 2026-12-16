@@ -406,10 +406,21 @@ pub struct Client {
     /// official default). Falls back to plaintext when the server does not
     /// answer the DH exchange.
     pub(crate) login_encrypt: bool,
+    pub(crate) app_name: Option<String>,
+    pub(crate) os_name: Option<String>,
+    pub(crate) session_timeout: i32,
     /// Opt-in gate for in-place LOB writes (write_lob/truncate_lob). The
     /// frames are JDBC-verified but the server misapplies them from a Rust
     /// session (LOB emptied / row deleted), so the safe default is refusal.
     pub(crate) lob_inplace_write: bool,
+    /// Column-name casing for result-set metadata (go-dm `columnNameCase`).
+    pub(crate) column_name_case: crate::config::ColumnNameCase,
+    /// In-row CLOB cells return bytes instead of text.
+    pub(crate) clob_to_bytes: bool,
+    /// Maximum rows per result set (0 = unlimited).
+    pub(crate) max_rows: i64,
+    /// Compatibility mode (0 none, 1 oracle, 2 mysql).
+    pub(crate) compatible_mode: u8,
     /// Long-LOB addressing (LOB_SETDATA/LOBTRUNCATE field widths). False:
     /// go-dm short variant (i32 fields + extended tail); true: JDBC long
     /// variant (i64 fields, no tail).
@@ -432,6 +443,16 @@ fn build_exec_frame_with_opts(
     has_result_set: bool,
     sql: &str,
 ) -> Vec<u8> {
+    build_exec_frame_with_opts_max(handle, auto_commit, has_result_set, sql, i64::MAX)
+}
+
+fn build_exec_frame_with_opts_max(
+    handle: u32,
+    auto_commit: bool,
+    has_result_set: bool,
+    sql: &str,
+    max_rows: i64,
+) -> Vec<u8> {
     let mut opts = [0u8; 44];
     opts[0] = if auto_commit { 1 } else { 0 }; // autoCommit @20
     // @21 MUST be 1 on this server build (dm-pure capture, 570592b): with 0,
@@ -440,7 +461,8 @@ fn build_exec_frame_with_opts(
     // hold for DM 8.1.2.x EXEC(5); verified live 2026-12-12.
     opts[1] = 1;
     opts[3] = 1; // exec flag @23
-    opts[7..15].copy_from_slice(&i64::MAX.to_le_bytes()); // maxRows @27..35
+    let effective_max_rows = if max_rows > 0 { max_rows } else { i64::MAX };
+    opts[7..15].copy_from_slice(&effective_max_rows.to_le_bytes()); // maxRows @27..35
     // result-set-encoding byte @38 (MsgVersion>=3): 1 = SELECT, 0 = DML
     // (zq.go:2349-2354); both verified live. BDTA stays off.
     opts[18] = if has_result_set { 1 } else { 0 };
@@ -493,8 +515,15 @@ impl Client {
             ssl_path: None,
             ssl_pwd: None,
             login_encrypt: false,
+            app_name: None,
+            os_name: None,
+            session_timeout: 0,
             long_lob: true,
             lob_inplace_write: false,
+            column_name_case: crate::config::ColumnNameCase::Natural,
+            clob_to_bytes: false,
+            max_rows: 0,
+            compatible_mode: 0,
             pstmt_cache: std::collections::HashMap::new(),
             pstmt_order: std::collections::VecDeque::new(),
         }
@@ -624,8 +653,15 @@ impl Client {
         client.ssl_path = opts.ssl_path.clone();
         client.ssl_pwd = opts.ssl_pwd.clone();
         client.login_encrypt = opts.login_encrypt;
+        client.app_name = opts.app_name.clone();
+        client.os_name = opts.os_name.clone();
+        client.session_timeout = opts.session_timeout;
         client.long_lob = true; // JDBC long-LOB addressing (frames verified against DmJdbcDriver8)
         client.lob_inplace_write = opts.lob_inplace_write;
+        client.column_name_case = opts.column_name_case;
+        client.clob_to_bytes = opts.clob_to_bytes;
+        client.max_rows = opts.max_rows;
+        client.compatible_mode = opts.compatible_mode;
 
         if let Some(_timeout) = opts.connect_timeout {
             // Apply timeout when creating the TCP stream
@@ -699,7 +735,12 @@ impl Client {
 
     /// Send login credentials to the server.
     fn send_login(&mut self, username: &str, password: &str, session_key: Option<Vec<u8>>) -> Result<()> {
-        let login = LoginMessage::new(username, password, &self.host);
+        let mut login = LoginMessage::new(username, password, &self.host);
+        login.app_name = self.app_name.clone().unwrap_or_default();
+        if let Some(os) = &self.os_name {
+            login.os_name = os.clone();
+        }
+        login.session_timeout = self.session_timeout;
         // Client timezone in MINUTES east of UTC (zq.go:2060 Dm_build_435=33;
         // n.go:492 computes it the same way from the local offset)
         let client_tz: i16 =
@@ -953,7 +994,7 @@ impl Client {
             // (the initial response only carries the first ~100 rows).
             rs.cursor_id = stmt_id as i16;
             self.fetch_all_batches(&mut rs)?;
-            rs.more_results = self.more_results_pending;
+        rs.more_results = self.more_results_pending;
             if rs.more_results {
                 self.multi_stmt = Some(stmt_id);
             }
@@ -969,6 +1010,30 @@ impl Client {
     /// The initial EXEC response only carries the first ~100 rows; the loop
     /// terminates on an empty batch because the echoed total may equal the
     /// batch size (DM8 8.1.2.x behaviour).
+    /// Post-fetch result-set fixups driven by connect options: column-name
+    /// casing (go-dm `columnNameCase`) and in-row CLOB cells as bytes
+    /// (`clobToBytes`).
+    fn finish_result_set(&self, rs: &mut ResultSet) {
+        match self.column_name_case {
+            crate::config::ColumnNameCase::Natural => {}
+            crate::config::ColumnNameCase::Upper => {
+                for col in &mut rs.columns {
+                    col.name = col.name.to_uppercase();
+                }
+            }
+            crate::config::ColumnNameCase::Lower => {
+                for col in &mut rs.columns {
+                    col.name = col.name.to_lowercase();
+                }
+            }
+        }
+        if self.clob_to_bytes {
+            for row in &mut rs.rows {
+                row.clob_as_bytes = true;
+            }
+        }
+    }
+
     fn fetch_all_batches(&mut self, rs: &mut ResultSet) -> Result<()> {
         loop {
             let before = rs.rows.len();
@@ -977,7 +1042,7 @@ impl Client {
             // -2002 "unprepared". That means the result is complete, not an
             // error (dm-pure treats retcodes 111/100 at the pagination
             // boundary the same way).
-            match self.fetch_more(rs, before, 65535) {
+            match self.fetch_more(rs, before, 0) {
                 Ok(_) => {}
                 Err(Error::ServerError(se))
                     if se.code == server_code::STATEMENT_NOT_PREPARED
@@ -991,10 +1056,14 @@ impl Client {
             if rs.rows.len() == before {
                 break;
             }
+            if self.max_rows > 0 && rs.rows.len() >= self.max_rows as usize {
+                break;
+            }
         }
         if self.lob_mode == dameng_types::LobMode::FetchAll {
             self.materialize_lobs(rs)?;
         }
+        self.finish_result_set(rs);
         Ok(())
     }
 
@@ -1084,7 +1153,9 @@ impl Client {
         let body = exec.encode_payload();
         let mut frame = Frame::new(EXEC, stmt_id, body.len() as i32);
         frame.header_area[3] = 1;
-        frame.header_area[7..15].copy_from_slice(&i64::MAX.to_le_bytes());
+        frame.header_area[7..15].copy_from_slice(
+            &(if self.max_rows > 0 { self.max_rows } else { i64::MAX }).to_le_bytes(),
+        );
         self.write_all(&frame.encode_with_payload(&body))?;
         let (exec_frame, exec_payload) = self.read_message()?;
         if exec_frame.response_code < 0 {
@@ -1635,7 +1706,8 @@ impl Client {
         opts[0] = if self.auto_commit { 1 } else { 0 }; // autoCommit
         opts[1] = 1; // direct execute (non-parameterized)
         opts[3] = 1;
-        opts[7..15].copy_from_slice(&i64::MAX.to_le_bytes()); // maxRows
+        let effective_max_rows = if self.max_rows > 0 { self.max_rows } else { i64::MAX };
+        opts[7..15].copy_from_slice(&effective_max_rows.to_le_bytes()); // maxRows
         opts[18] = 0; // isBdtaRS: off — go-dm only enables it when the login
                       // response advertises it, JDBC never sends it, and with
                       // it on the server rejects LOB_SETDATA on fetched
@@ -1701,6 +1773,13 @@ impl Client {
         let start = start_row as i64;
         frame.header_area[0..8].copy_from_slice(&start.to_le_bytes());
         frame.header_area[8..16].copy_from_slice(&i64::MAX.to_le_bytes());
+        // Prefetch hint (go-dm dm_build_476 writes it at opts @18..22, clamped
+        // [32, 65536], only when it can compute a byte budget). 0/negative =
+        // omit, keeping the frame byte-identical to the verified capture.
+        let prefetch = _prefetch_bytes.clamp(32, 65536);
+        if _prefetch_bytes > 0 {
+            frame.header_area[18..22].copy_from_slice(&prefetch.to_le_bytes());
+        }
         let bytes = frame.encode_with_payload(&[]);
         self.write_all(&bytes)?;
 
@@ -1797,7 +1876,8 @@ impl Client {
         }
         self.stream_lob_params(stmt_id, &params)?;
         let bind_params = self.clear_off_row_placeholders(&params);
-        let bind_exec2 = BindExec2Message::new(self.auto_commit, false, bind_params);
+        let mut bind_exec2 = BindExec2Message::new(self.auto_commit, false, bind_params);
+        bind_exec2.max_rows = if self.max_rows > 0 { self.max_rows } else { 0 };
         self.write_all(&bind_exec2.encode_frame(stmt_id))?;
 
         // The CALL's answer: OUT parameter values first, then — when a cursor

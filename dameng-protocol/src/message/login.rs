@@ -30,6 +30,14 @@ pub struct LoginMessage {
     pub password: String,
     pub hostname: String,
     pub os_name: String,
+    /// Application name — the third string in the login body. The dmPython
+    /// capture sends it empty (the 4 zero bytes long misread as a
+    /// "separator"), the JDBC capture sends "java" (the JVM process name).
+    pub app_name: String,
+    /// Server-side session timeout in seconds (login header @35..39, i32 LE
+    /// — go-dm zq.go:2096 `Dm_build_1552(Dm_build_776, ...)`). 0 = server
+    /// default.
+    pub session_timeout: i32,
 }
 
 impl LoginMessage {
@@ -39,6 +47,8 @@ impl LoginMessage {
             password: password.to_string(),
             hostname: hostname.to_string(),
             os_name: format!("{} {}", std::env::consts::FAMILY, std::env::consts::OS),
+            app_name: String::new(),
+            session_timeout: 0,
         }
     }
 
@@ -69,12 +79,14 @@ impl LoginMessage {
             buf.put_u8(self.password.as_bytes()[i] ^ key_byte);
         }
 
-        // Separator (4 bytes of zeros) — required by this login layout; a
-        // clientType-2/JDBC-style body (credentials, OS user, OS name, host,
-        // client-info TLV, no separator) logs in but REGRESSES reads:
-        // streamed-LOB binds return empty values and composite decoding
-        // breaks (verified live 2026-12-15).
-        buf.put_bytes(0, 4);
+        // App name (i32 length + bytes). Empty by default — the empty field
+        // is byte-identical to the 4-zero bytes long misread as a
+        // "separator"; the JDBC capture sends "java" here. A non-empty
+        // clientType-2/JDBC-style login body REGRESSES reads (streamed-LOB
+        // binds return empty, composite decoding breaks — verified live
+        // 2026-12-15), so the default stays empty.
+        buf.put_i32_le(self.app_name.len() as i32);
+        buf.put_slice(self.app_name.as_bytes());
 
         // OS name (i32 length + plaintext bytes)
         let os_bytes = self.os_name.as_bytes();
@@ -194,6 +206,9 @@ impl LoginMessage {
         // Offset 33: client local timezone in MINUTES (i16 LE) — zq.go:2060
         // (Dm_build_435 = 33); the server uses it as the session timezone.
         frame[33..35].copy_from_slice(&client_tz_minutes.to_le_bytes());
+        // Offset 35..39: server-side session timeout in seconds (i32 LE,
+        // go-dm Dm_build_776 = 35; 0 = server default).
+        frame[35..39].copy_from_slice(&self.session_timeout.to_le_bytes());
         // Offset 40/41/42: rwSeparate=0, NewLobFlag=1, osAuthType=0 —
         // matches the official encrypted-login header (wire capture,
         // go-dm 8.1.5.88).

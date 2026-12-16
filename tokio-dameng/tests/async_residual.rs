@@ -358,18 +358,18 @@ fn pool_honours_connect_options() {
             PoolConfig { max_size: 1, ..Default::default() },
         );
         let mut c = pool.get().await.expect("get");
-        c.execute("CREATE TABLE DM_RT_OPTS (ID INT)").await.expect("ddl");
-        c.execute("INSERT INTO DM_RT_OPTS VALUES (1)").await.expect("insert");
+        c.execute("CREATE TABLE DM_RT_OPTX (ID INT)").await.expect("ddl");
+        c.execute("INSERT INTO DM_RT_OPTX VALUES (1)").await.expect("insert");
 
         // Another session must not see the row.
         let other = Client::connect_with(&opts).await.expect("second session");
         let mut other = other;
-        let rs = other.query("SELECT COUNT(*) FROM DM_RT_OPTS").await.expect("count");
+        let rs = other.query("SELECT COUNT(*) FROM DM_RT_OPTX").await.expect("count");
         let n: i32 = rs.first().unwrap().get_i32(0).unwrap();
         assert_eq!(n, 0, "pooled connection committed despite auto_commit(false)");
 
         c.rollback().await.expect("rollback");
-        let _ = c.execute("DROP TABLE DM_RT_OPTS").await;
+        let _ = c.execute("DROP TABLE DM_RT_OPTX").await;
     });
 }
 
@@ -1003,6 +1003,44 @@ fn lob_inplace_write_refuses_by_default() {
         assert_eq!(persisted, big);
         c.execute("DELETE FROM DM_RT_LBW WHERE ID = 901").await.expect("cleanup");
         c.execute("COMMIT").await.expect("cleanup commit");
+    });
+}
+
+/// The optimistic in-place write flow
+/// #10/#15: connect options with wire/client behaviour (tokio mirror).
+#[test]
+fn connect_options_max_rows_name_case_clob_bytes() {
+    let Some(rt) = gated_rt() else { return };
+    rt.block_on(async move {
+        let mut c = connect().await.expect("connect");
+        c.execute("DROP TABLE DM_RT_OPTX").await.ok();
+        c.execute("CREATE TABLE DM_RT_OPTX (ID INT, NOTE CLOB)").await.expect("create");
+        for i in 0..30 {
+            c.execute_with_params("INSERT INTO DM_RT_OPTX VALUES (?, ?)", &[&i, &format!("row{i}")])
+                .await
+                .expect("insert");
+        }
+        c.commit().await.expect("commit");
+
+        let opts = tokio_dameng::config::ConnectOptions::new(
+            &env("DM_HOST", "127.0.0.1"),
+            env("DM_PORT", "5236").parse().unwrap_or(5236),
+            &env("DM_USER", "SYSDBA"),
+            &env("DM_PASS", "SYSDBA001"),
+        )
+        .max_rows(10)
+        .column_name_case(tokio_dameng::config::ColumnNameCase::Upper)
+        .clob_to_bytes(true);
+        let mut c = Client::connect_with(&opts).await.expect("connect");
+
+        let rs = c.query("SELECT ID, NOTE FROM DM_RT_OPTX ORDER BY ID").await.expect("query");
+        assert_eq!(rs.rows.len(), 10, "max_rows must cap the fetch loop");
+        assert_eq!(rs.columns[1].name, "NOTE", "columnNameCase=upper");
+        let note = cell(&rs, 0, 1);
+        assert_eq!(note, DmValue::Bytea(b"row0".to_vec()), "clobToBytes returns bytes");
+
+        c.execute("DROP TABLE DM_RT_OPTX").await.ok();
+        c.commit().await.ok();
     });
 }
 

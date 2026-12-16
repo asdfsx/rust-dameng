@@ -27,7 +27,7 @@
 
 | # | 差距 | go-dm | 状态 |
 |---|---|---|---|
-| 10 | 连接选项缺：`appName/osName`、`sessionTimeout`（服务端超时）、`columnNameCase`、`compatibleMode`、`maxRows`、`clobToBytes`、`continueBatchOnError/batchType` | 全部 DSN 可配 | 待讨论 |
+| 10 | 连接选项缺：`appName/osName`、`sessionTimeout`（服务端超时）、`columnNameCase`、`compatibleMode`、`maxRows`、`clobToBytes`、`continueBatchOnError/batchType` | 全部 DSN 可配 | **已修复**（appName/osName/sessionTimeout/columnNameCase/compatibleMode/maxRows/clobToBytes 全部接入：登录体第三串即 appName——此前的"分隔符"就是空 appName；sessionTimeout 走登录头 @35..39；maxRows 进 EXEC opts @27..35 + FETCH 截断；columnNameCase/clobToBytes 为客户端后处理。`continueBatchOnError/batchType` 随 executeBatch 功能将来一并做） |
 | 11 | 高可用：EP 组、`loginMode` 主备排序、故障转移、`driverReconnect`、读写分离 | 完整（`x.go`/`y.go`/`zf.go`/`zg.go`） | 待讨论 |
 | 12 | 安全：Kerberos、UKey、第三方密码卡插件、通信加密 + CRC-32 登录 | 支持 | 待讨论 |
 | 13 | 生态：无真正的 sqlx/deadpool/bb8 适配（`sqlx/` 目录只是辅助类型）；无 ORM 集成 | 自带 gorm dialect | 待讨论 |
@@ -37,7 +37,7 @@
 | # | 差距 | 状态 |
 |---|---|---|
 | 14 | `log` 仅 3 处调用点，无 SQL 日志/慢 SQL 统计；无 i18n | 待讨论 |
-| 15 | 列 `baseName` 已请求但在 `Column` 中丢弃；`fetch_more` 的 prefetch 字节参数被忽略 | 待讨论 |
+| 15 | 列 `baseName` 已请求但在 `Column` 中丢弃；`fetch_more` 的 prefetch 字节参数被忽略 | **已修复**（`Column.base_name` 存储并公开；fetch_more 的 prefetch 以 i32 写入 FETCH 头 @18..22，clamp [32,65536]，≤0 时保持已验证帧形） |
 | 16 | **dameng-types 4 个测试陈旧**：断言用旧类型码（INT=4），实现已按 `zzn.go` 线上表（INT=7）修正 | **已修复**（断言已对齐线上类型码） |
 | 17 | **sync crate 预存在失败**：`blob_roundtrip_returns_inserted_bytes`（BLOB 回读全 0）、`stmt_cache_reuses_prepared_statements`（相同 SQL 缓存条目数 ≠ 1） | **已修复**（根因见下） |
 | 18 | **空结果集伪造出一行全 NULL 的垃圾行**（表现为 `get::<T>` 报 `column is NULL`，`async_query` 示例因此失败）；参数化空结果还会卡满 30s 读超时 | **已修复** |

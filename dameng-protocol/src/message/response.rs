@@ -189,6 +189,10 @@ pub struct Column {
     pub table_name: String,
     /// Schema name.
     pub schema_name: String,
+    /// Base column name (requested via the StatementAllocate
+    /// readBaseColName flag — the underlying physical column when `name` is
+    /// an alias).
+    pub base_name: String,
     /// LOB tab_id (only set for BLOB/CLOB columns).
     pub lob_tab_id: i32,
     /// LOB col_id (only set for BLOB/CLOB columns).
@@ -210,6 +214,10 @@ pub struct Row {
     pub columns: Arc<Vec<Column>>,
     /// Server encoding for text decoding.
     pub encoding: ServerEncoding,
+    /// When set, in-row CLOB cells decode to `DmValue::Bytea` instead of
+    /// `DmValue::Text` (the `clobToBytes` connect option). Set by the client
+    /// after the fetch; default false.
+    pub clob_as_bytes: bool,
 }
 
 impl Row {
@@ -219,6 +227,7 @@ impl Row {
             values,
             columns,
             encoding,
+            clob_as_bytes: false,
         }
     }
 
@@ -608,12 +617,19 @@ fn lob_in_row(cell: &[u8]) -> Option<&[u8]> {
             return decode_object_blob(blob, desc, self.encoding);
         }
         let dm_ty = DmValueType::from_type_code(col.type_code)?;
-        dameng_types::decode_value(
+        let v = dameng_types::decode_value(
             dm_ty,
             data,
             matches!(dm_ty, DmValueType::BLOB | DmValueType::CLOB)
                 .then_some((col.lob_tab_id, col.lob_col_id as i16)),
-        )
+        );
+        // clobToBytes: in-row CLOB cells come back as bytes instead of text.
+        if self.clob_as_bytes && dm_ty == DmValueType::CLOB {
+            if let Some(DmValue::Text(s)) = v.as_ref() {
+                return Some(DmValue::Bytea(s.as_bytes().to_vec()));
+            }
+        }
+        v
     }
 
     /// NULL-safe i32.
@@ -1124,10 +1140,11 @@ pub(crate) fn parse_column(payload: &[u8], cur: &mut usize, encoding: ServerEnco
     // appends a length-prefixed base column name after the four strings
     // (go-dm zq.go dm_build_652). Skipping it would desynchronize every
     // subsequent field by 2 + len bytes.
+    let mut base_name = String::new();
     if *cur + 2 <= payload.len() {
         let base_len = u16le(payload, *cur)? as usize;
         *cur += 2;
-        let _base_name = take(base_len, cur);
+        base_name = take(base_len, cur);
     }
 
     let lob = item_flag & 0x02 != 0;
@@ -1170,6 +1187,7 @@ pub(crate) fn parse_column(payload: &[u8], cur: &mut usize, encoding: ServerEnco
         display_size: 0,
         table_name,
         schema_name,
+        base_name,
         lob_tab_id,
         lob_col_id,
         type_desc: None,

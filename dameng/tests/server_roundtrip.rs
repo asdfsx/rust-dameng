@@ -943,6 +943,46 @@ fn lob_inplace_write_refuses_by_default() {
     c.execute("COMMIT").expect("cleanup commit");
 }
 
+/// The optimistic in-place write flow
+/// #10 connect options with wire/client behaviour: `max_rows` caps the fetch
+/// loop (opts @7..15 carry it server-side), `columnNameCase` rewrites the
+/// metadata names, `clobToBytes` returns in-row CLOB cells as bytes.
+#[test]
+fn connect_options_max_rows_name_case_clob_bytes() {
+    let Some(mut c) = gated() else { return };
+    c.execute("DROP TABLE DM_RT_OPTX").ok();
+    c.execute("CREATE TABLE DM_RT_OPTX (ID INT, NOTE CLOB)").expect("create");
+    for i in 0..30 {
+        c.execute_with_params(
+            "INSERT INTO DM_RT_OPTX VALUES (?, ?)",
+            &[&i, &format!("row{i}")],
+        )
+        .expect("insert");
+    }
+    c.execute("COMMIT").expect("commit");
+
+    let opts = dameng::config::ConnectOptions::new(
+        &env("DM_HOST", "127.0.0.1"),
+        env("DM_PORT", "5236").parse().unwrap_or(5236),
+        &env("DM_USER", "SYSDBA"),
+        &env("DM_PASS", "SYSDBA001"),
+    )
+    .max_rows(10)
+    .column_name_case(dameng::config::ColumnNameCase::Upper)
+    .clob_to_bytes(true);
+    let mut c = dameng::Client::connect_with(&opts).expect("connect");
+
+    let rs = c.query("SELECT ID, NOTE FROM DM_RT_OPTX ORDER BY ID").expect("query");
+    assert_eq!(rs.rows.len(), 10, "max_rows must cap the fetch loop");
+    assert_eq!(rs.columns[0].name, "ID");
+    assert_eq!(rs.columns[1].name, "NOTE", "columnNameCase=upper");
+    let note = cell(&rs, 0, 1);
+    assert_eq!(note, DmValue::Bytea(b"row0".to_vec()), "clobToBytes returns bytes");
+
+    c.execute("DROP TABLE DM_RT_OPTX").ok();
+    c.execute("COMMIT").ok();
+}
+
 /// The optimistic in-place write flow (JDBC-shaped frames: clientType-2
 /// login, 31-byte LOBGETLEN ping, long-LOB LOBSETDATA/LOBTRUNCATE). The
 /// frames are byte-verified against live DmJdbcDriver8 captures and the

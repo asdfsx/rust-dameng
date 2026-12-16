@@ -285,6 +285,7 @@ mod tests {
                 table_name: "".to_string(),
                 schema_name: "".to_string(),
                 lob_tab_id: 0, lob_col_id: 0,
+                base_name: String::new(),
                 type_desc: None,
             },
             dameng_protocol::Column {
@@ -296,6 +297,7 @@ mod tests {
                 table_name: "".to_string(),
                 schema_name: "".to_string(),
                 lob_tab_id: 0, lob_col_id: 0,
+                base_name: String::new(),
                 type_desc: None,
             },
         ];

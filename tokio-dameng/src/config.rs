@@ -8,6 +8,16 @@ use std::time::Duration;
 
 use dameng_protocol::message::isolation::IsolationLevel;
 
+/// Result-set column name casing (go-dm `columnNameCase`; 0 natural,
+/// 1 upper, 2 lower).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColumnNameCase {
+    #[default]
+    Natural,
+    Upper,
+    Lower,
+}
+
 /// Connection configuration options for Dameng database.
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
@@ -54,6 +64,25 @@ pub struct ConnectOptions {
     /// driver's loginEncrypt=1 default). Works against DM 8.1.2.128 since
     /// the login body was corrected to the clientType-2 layout (2026-12-15).
     pub login_encrypt: bool,
+    /// Application name sent in the LOGIN body's third string (the JDBC
+    /// driver sends "java"). Empty by default.
+    pub app_name: Option<String>,
+    /// OS name sent in the LOGIN body (default: detected from the process
+    /// environment, e.g. "unix macos").
+    pub os_name: Option<String>,
+    /// Server-side session timeout in seconds (LOGIN header @35..39).
+    /// 0 = server default.
+    pub session_timeout: i32,
+    /// Column-name casing applied to result-set metadata. Default Natural.
+    pub column_name_case: ColumnNameCase,
+    /// Compatibility mode (0 = none, 1 = Oracle, 2 = MySQL — go-dm
+    /// `compatibleMode`). Stored on the client for behavioral switches.
+    pub compatible_mode: u8,
+    /// Maximum rows per result set (0 = unlimited). Sent in the EXEC opts
+    /// (`@7..15`, go-dm zq.go:2369) and enforced by the fetch loop.
+    pub max_rows: i64,
+    /// Return in-row CLOB values as bytes instead of text.
+    pub clob_to_bytes: bool,
     /// Opt-in for in-place LOB writes (`write_lob`/`truncate_lob`).
     ///
     /// The LOBSETDATA/LOBTRUNCATE frames match the official JDBC driver
@@ -87,6 +116,13 @@ impl ConnectOptions {
             ssl_pwd: None,
             compress: dameng_protocol::compress::CompressMode::Off,
             login_encrypt: false,
+            app_name: None,
+            os_name: None,
+            session_timeout: 0,
+            column_name_case: ColumnNameCase::Natural,
+            compatible_mode: 0,
+            max_rows: 0,
+            clob_to_bytes: false,
             lob_inplace_write: false,
         }
     }
@@ -167,6 +203,54 @@ impl ConnectOptions {
         self.lob_mode = lob_mode;
         self
     }
+    /// Set the application name (LOGIN body, third string).
+    pub fn app_name(mut self, v: impl Into<String>) -> Self {
+        self.app_name = Some(v.into());
+        self
+    }
+
+    /// Set the OS name (LOGIN body).
+    pub fn os_name(mut self, v: impl Into<String>) -> Self {
+        self.os_name = Some(v.into());
+        self
+    }
+
+    /// Server-side session timeout (seconds).
+    pub fn session_timeout(mut self, v: i32) -> Self {
+        self.session_timeout = v;
+        self
+    }
+
+    /// Column-name casing for result-set metadata.
+    pub fn column_name_case(mut self, v: ColumnNameCase) -> Self {
+        self.column_name_case = v;
+        self
+    }
+
+    /// Compatibility mode (0 none, 1 oracle, 2 mysql).
+    pub fn compatible_mode(mut self, v: u8) -> Self {
+        self.compatible_mode = v;
+        self
+    }
+
+    /// Maximum rows per result set (0 = unlimited).
+    pub fn max_rows(mut self, v: i64) -> Self {
+        self.max_rows = v;
+        self
+    }
+
+    /// In-row CLOB cells return bytes instead of text.
+    pub fn clob_to_bytes(mut self, v: bool) -> Self {
+        self.clob_to_bytes = v;
+        self
+    }
+
+    /// Opt in to in-place LOB writes (experimental).
+    pub fn lob_inplace_write(mut self, v: bool) -> Self {
+        self.lob_inplace_write = v;
+        self
+    }
+
 
     /// Set the transaction isolation level.
     pub fn isolation_level(mut self, level: IsolationLevel) -> Self {
@@ -309,7 +393,40 @@ impl ConnectOptions {
         if let Some(ac) = query_params.get("auto_commit") {
             opts.auto_commit = ac == "true";
         }
-        if let Some(lm) = query_params.get("lobMode").or_else(|| query_params.get("lob_mode")) {
+                if let Some(an) = query_params.get("appName") {
+            opts.app_name = Some(an.clone());
+        }
+        if let Some(on) = query_params.get("osName") {
+            opts.os_name = Some(on.clone());
+        }
+        if let Some(st) = query_params.get("sessionTimeout") {
+            if let Ok(v) = st.parse::<i32>() {
+                opts.session_timeout = v;
+            }
+        }
+        if let Some(cnc) = query_params.get("columnNameCase") {
+            opts.column_name_case = match cnc.as_str() {
+                "1" | "upper" | "upper_case" | "UPPER" => ColumnNameCase::Upper,
+                "2" | "lower" | "lower_case" | "LOWER" => ColumnNameCase::Lower,
+                _ => ColumnNameCase::Natural,
+            };
+        }
+        if let Some(cmv) = query_params.get("compatibleMode") {
+            opts.compatible_mode = match cmv.as_str() {
+                "1" | "oracle" | "ORACLE" => 1,
+                "2" | "mysql" | "MYSQL" => 2,
+                _ => 0,
+            };
+        }
+        if let Some(mr) = query_params.get("maxRows") {
+            if let Ok(v) = mr.parse::<i64>() {
+                opts.max_rows = v;
+            }
+        }
+        if let Some(cb) = query_params.get("clobToBytes") {
+            opts.clob_to_bytes = matches!(cb.as_str(), "1" | "true");
+        }
+if let Some(lm) = query_params.get("lobMode").or_else(|| query_params.get("lob_mode")) {
             opts.lob_mode = match lm.as_str() {
                 "1" | "locator" => dameng_types::LobMode::Locator,
                 "2" | "fetchAll" | "fetch_all" => dameng_types::LobMode::FetchAll,
@@ -422,6 +539,21 @@ mod tests {
         assert_eq!(opts.host, "127.0.0.1");
         assert_eq!(opts.port, 5236);
     }
+    #[test]
+    fn test_dsn_new_options() {
+        let opts = ConnectOptions::from_dsn(
+            "dm://SYSDBA:SYSDBA@127.0.0.1:5236/?appName=myapp&osName=linux&sessionTimeout=300&columnNameCase=upper&compatibleMode=oracle&maxRows=100&clobToBytes=1",
+        )
+        .unwrap();
+        assert_eq!(opts.app_name.as_deref(), Some("myapp"));
+        assert_eq!(opts.os_name.as_deref(), Some("linux"));
+        assert_eq!(opts.session_timeout, 300);
+        assert_eq!(opts.column_name_case, ColumnNameCase::Upper);
+        assert_eq!(opts.compatible_mode, 1);
+        assert_eq!(opts.max_rows, 100);
+        assert!(opts.clob_to_bytes);
+    }
+
 
     #[test]
     fn test_dsn_isolation_level() {
