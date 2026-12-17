@@ -1,0 +1,56 @@
+# TEXT/CLOB 两个边界值缺陷：空串报 -3433，NULL 读挂起 30s 断连
+
+- **日期**: 2026-12-17
+- **状态**: 已发现、已隔离；根因待查（不阻塞 capsule-manager：引擎永不写入空串/NULL 的 TEXT 值）
+- **影响**: `tokio-dameng`（sync `dameng` 未复测，实现同源大概率相同）
+- **发现途径**: trustflow-capsule-manager 的 TEXT 往返探针
+  （.scratch/dameng-performance/dsn-schema-probe text-roundtrip bin）
+
+## 现象（DM 8.1.2.128 容器，lobMode=FetchAll）
+
+| 用例 | 结果 |
+|---|---|
+| 非空 in-row TEXT（8/26/60 字节，含中文） | ✅ 修复 type-19 剥头后读取正确 |
+| 空串 TEXT（`''`）写入成功，SELECT 该行 | ❌ `server error -3433: 表空间处于脱机状态` |
+| NULL TEXT 单元格（列允许 NULL，值为 NULL） | ❌ SELECT 挂起 30s（read_timeout），连接被销毁 |
+
+同一数据 disql 直读完全正常（6 行含空串/NULL 全部返回）——**数据无损，
+问题在驱动的读取路径**。所有表空间 `V$TABLESPACE.STATUS$=0`（ONLINE），
+-3433 为服务器对异常 LOB 定位符读取的误报性错误。
+
+## 初步分析
+
+- **空串 TEXT**：服务器把零长 CLOB 存为 out-of-row（cell 首字节 0x02
+  locator）。FetchAll 物化路径 `materialize_lobs` → `read_lob_inner`，
+  locator 由 `from_nblob_head(raw).with_tab_col_id(col.lob_tab_id,
+  col.lob_col_id)` 构造——疑似 TEXT(19) 列的 lob_tab_id/lob_col_id 元数据
+  没有正确透传（或零长 locator 不应发起 LOBREAD，直接置空串即可），
+  服务器按错误位置读 LOB → -3433。
+- **NULL TEXT**：SELECT 一到含 NULL TEXT 的行就等满 read_timeout，之后
+  连接被关（`NotConnected`）——像 FETCH/OPE 应答解析对 NULL CLOB 单元格
+  的字段长度判读错了，多读/少读了字节导致协议失步。
+
+## 待办
+
+1. 抓 wire capture（docs/dameng_wireshark.lua）对照官方 JDBC 对
+   空串/NULL TEXT 的 FETCH 应答格式；
+2. 空 case 短路：物化时识别零长 locator 直接写空串（in_row_cell(空)），
+   不发 LOBREAD；
+3. NULL case：对 CLOB 列 NULL 标记的解析修协议步进。
+
+## 复现
+
+`.scratch/dameng-performance/dsn-schema-probe`（capsule-manager 仓库）：
+
+```bash
+cargo run --release --bin text-roundtrip
+# id=2(空串) → -3433；id=6(NULL) → 30s 超时断连；其余全 OK
+```
+
+## 备注
+
+- capsule-manager 的业务写入永不产生这两种值（rules 的 op/global 约束
+  最小为 "[]"，signature 为非空 base64；data_meta.parents 为 VARCHAR
+  非 TEXT），故主流程不受影响；
+- 与 in-row 剥头缺陷（2026-12-17-queryrow-get-does-not-strip-inrow-lob-head.md）
+  相互独立。

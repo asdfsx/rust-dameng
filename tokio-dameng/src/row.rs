@@ -581,6 +581,41 @@ impl<'de> DmDecode<'de> for Option<chrono::NaiveDateTime> {
 
 // ─── QueryRow methods ───────────────────────────────────────────────────────
 
+/// The cell bytes a `get::<T>` should decode: for CLOB/BLOB columns the
+/// server delivers small values in-row with an NBLOB head (flag byte 0x01,
+/// blob id, length, ... — 13 or 43 bytes), so the head is stripped here and
+/// only the content is handed to `DmDecode` (the protocol-level
+/// `Row::get(idx, columns)` does the same via `decode_value`). Non-LOB
+/// columns pass through unchanged; out-of-row locator cells are left alone
+/// (connect with `LobMode::FetchAll` to have the driver materialize them
+/// as in-row before this point).
+///
+/// Discovered via trustflow-capsule-manager: TEXT signatures read back with
+/// the 13-byte head attached, breaking base64 decoding downstream — see
+/// docs/bugs/2026-12-17-queryrow-get-does-not-strip-inrow-lob-head.md.
+fn decode_cell<'a>(
+    row: &'a Row,
+    columns: &'a [Column],
+    idx: usize,
+) -> Option<&'a [u8]> {
+    let value = row.values.get(idx).and_then(|v| v.as_deref())?;
+    let Some(col) = columns.get(idx) else {
+        return Some(value);
+    };
+    let is_lob = matches!(
+        col.type_code,
+        // DM wire type 19 = TEXT/CLOB family (TEXT columns report 19, not
+        // the CLOB constant 14 — verified live against DM 8.1.2.128).
+        19 | dameng_protocol::message::dm_type::CLOB | dameng_protocol::message::dm_type::BLOB
+    );
+    if is_lob && value.first() == Some(&dameng_types::LOB_IN_ROW_FLAG) {
+        if let Some(inline) = dameng_types::lob_in_row_data(value) {
+            return Some(inline);
+        }
+    }
+    Some(value)
+}
+
 impl QueryRow {
     /// Get a decoded value at the given column index.
     ///
@@ -591,7 +626,7 @@ impl QueryRow {
     /// let addr: Option<&str> = row.get(2)?;
     /// ```
     pub fn get<'de, T: DmDecode<'de>>(&'de self, idx: usize) -> crate::error::Result<T> {
-        let value = self.row.values.get(idx).and_then(|v| v.as_deref());
+        let value = decode_cell(&self.row, &self.columns, idx);
         T::decode(value)
     }
 
@@ -607,7 +642,7 @@ impl<'a> QueryRowRef<'a> {
     where
         'a: 'de,
     {
-        let value = self.row.values.get(idx).and_then(|v| v.as_deref());
+        let value = decode_cell(self.row, self.columns, idx);
         T::decode(value)
     }
 }
