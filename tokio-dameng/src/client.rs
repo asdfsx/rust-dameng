@@ -824,7 +824,30 @@ impl Client {
                 client.connect(&opts.username, &opts.password).await
             };
             match attempt {
-                Ok(()) => return Ok(client),
+                Ok(()) => {
+                    // Session default schema (`schema` connect option). DM has
+                    // no login-body field for it; the official JDBC driver
+                    // implements setSchema by executing SET SCHEMA, so run it
+                    // once per session after a successful login. Unqualified
+                    // SQL then resolves against this schema for the whole
+                    // connection lifetime (verified against DM 8.1.2.128:
+                    // two same-named tables in distinct schemas resolve
+                    // correctly through the pool's connect_with paths).
+                    if let Some(schema) = opts.schema.as_deref() {
+                        if !schema.is_empty() {
+                            if !schema
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '#')
+                            {
+                                return Err(crate::error::Error::ConfigError(format!(
+                                    "invalid schema name {schema:?}: only ASCII letters, digits, '_', '$', '#' are allowed"
+                                )));
+                            }
+                            client.execute(&format!("SET SCHEMA {schema}")).await?;
+                        }
+                    }
+                    return Ok(client);
+                }
                 Err(e) => {
                     last_err = Some(e);
                     // next endpoint

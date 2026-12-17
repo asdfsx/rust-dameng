@@ -57,63 +57,63 @@ fn typed_extract_expr(ty: &syn::Type, ty_str: &str, col_idx: usize) -> proc_macr
     let idx = col_idx;
     match ty_str {
         "i32" => {
-            quote! { row.get_i32(#idx).map_err(tokio_dameng::error::Error::DecodeError)? }
+            quote! { row.get_i32(#idx).map_err(tokio_dameng::error::Error::Protocol)? }
         }
         "i64" => {
-            quote! { row.get_i64(#idx).map_err(tokio_dameng::error::Error::DecodeError)? }
+            quote! { row.get_i64(#idx).map_err(tokio_dameng::error::Error::Protocol)? }
         }
         "i16" => {
-            quote! { row.get_i16(#idx).map_err(tokio_dameng::error::Error::DecodeError)? }
+            quote! { row.get_i16(#idx).map_err(tokio_dameng::error::Error::Protocol)? }
         }
         "i8" => {
-            quote! { row.get_i8(#idx).map_err(tokio_dameng::error::Error::DecodeError)? }
+            quote! { row.get_i8(#idx).map_err(tokio_dameng::error::Error::Protocol)? }
         }
         "u32" => {
-            quote! { row.get_i32(#idx).map(|v| v as u32).map_err(tokio_dameng::error::Error::DecodeError)? }
+            quote! { row.get_i32(#idx).map(|v| v as u32).map_err(tokio_dameng::error::Error::Protocol)? }
         }
         "u64" => {
-            quote! { row.get_i64(#idx).map(|v| v as u64).map_err(tokio_dameng::error::Error::DecodeError)? }
+            quote! { row.get_i64(#idx).map(|v| v as u64).map_err(tokio_dameng::error::Error::Protocol)? }
         }
         "u16" => {
-            quote! { row.get_i16(#idx).map(|v| v as u16).map_err(tokio_dameng::error::Error::DecodeError)? }
+            quote! { row.get_i16(#idx).map(|v| v as u16).map_err(tokio_dameng::error::Error::Protocol)? }
         }
         "u8" => {
-            quote! { row.get_i8(#idx).map(|v| v as u8).map_err(tokio_dameng::error::Error::DecodeError)? }
+            quote! { row.get_i8(#idx).map(|v| v as u8).map_err(tokio_dameng::error::Error::Protocol)? }
         }
         "f32" => {
-            quote! { row.get_f32(#idx).map_err(tokio_dameng::error::Error::DecodeError)? }
+            quote! { row.get_f32(#idx).map_err(tokio_dameng::error::Error::Protocol)? }
         }
         "f64" => {
-            quote! { row.get_f64(#idx).map_err(tokio_dameng::error::Error::DecodeError)? }
+            quote! { row.get_f64(#idx).map_err(tokio_dameng::error::Error::Protocol)? }
         }
         "String" => {
-            quote! { row.get_str(#idx).map_err(tokio_dameng::error::Error::DecodeError)? }
+            quote! { row.get_str(#idx).map_err(tokio_dameng::error::Error::Protocol)? }
         }
         "bool" => {
-            quote! { row.get_i32(#idx).map(|v| v != 0).map_err(tokio_dameng::error::Error::DecodeError)? }
+            quote! { row.get_i32(#idx).map(|v| v != 0).map_err(tokio_dameng::error::Error::Protocol)? }
         }
         "Vec<u8>" => {
-            quote! { row.get_bytes(#idx).map_err(tokio_dameng::error::Error::DecodeError)? }
+            quote! { row.get_bytes(#idx).map_err(tokio_dameng::error::Error::Protocol)? }
         }
         "Option<i32>" => {
-            quote! { row.get_opt_i32(#idx).map_err(tokio_dameng::error::Error::DecodeError)? }
+            quote! { row.get_opt_i32(#idx).map_err(tokio_dameng::error::Error::Protocol)? }
         }
         "Option<i64>" => {
-            quote! { row.get_opt_i64(#idx).map_err(tokio_dameng::error::Error::DecodeError)? }
+            quote! { row.get_opt_i64(#idx).map_err(tokio_dameng::error::Error::Protocol)? }
         }
         "Option<String>" => {
-            quote! { row.get_opt_str(#idx).map_err(tokio_dameng::error::Error::DecodeError)? }
+            quote! { row.get_opt_str(#idx).map_err(tokio_dameng::error::Error::Protocol)? }
         }
         "Option<f64>" => {
-            quote! { row.get_opt_f64(#idx).map_err(tokio_dameng::error::Error::DecodeError)? }
+            quote! { row.get_opt_f64(#idx).map_err(tokio_dameng::error::Error::Protocol)? }
         }
         "Option<bool>" => {
-            quote! { row.get_opt_i32(#idx).map(|v| v.map(|x| x != 0)).map_err(tokio_dameng::error::Error::DecodeError)? }
+            quote! { row.get_opt_i32(#idx).map(|v| v.map(|x| x != 0)).map_err(tokio_dameng::error::Error::Protocol)? }
         }
         _ => {
             quote! {
-                String::from(row.get_str(#idx).map_err(tokio_dameng::error::Error::DecodeError)?)
-                    .parse::<#ty>().map_err(tokio_dameng::error::Error::DecodeError)?
+                String::from(row.get_str(#idx).map_err(tokio_dameng::error::Error::Protocol)?)
+                    .parse::<#ty>().map_err(tokio_dameng::error::Error::Protocol)?
             }
         }
     }

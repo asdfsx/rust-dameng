@@ -179,6 +179,26 @@ impl ConnectOptions {
         self
     }
 
+    /// Set the EP login mode: 0 primary-first, 1 primary-only, 2 standby-only,
+    /// 3 standby-first, 4 DSN order (default).
+    pub fn login_mode(mut self, mode: u8) -> Self {
+        self.login_mode = mode;
+        self
+    }
+
+    /// Set the EP host list (multi-endpoint failover; equivalent to the
+    /// comma-separated DSN host form).
+    pub fn hosts(mut self, hosts: Vec<(String, u16)>) -> Self {
+        self.hosts = hosts;
+        self
+    }
+
+    /// Set the per-frame read timeout (hang protection; default 30s).
+    pub fn read_timeout(mut self, t: std::time::Duration) -> Self {
+        self.read_timeout = t;
+        self
+    }
+
     /// Set the database schema.
     pub fn schema(mut self, schema: &str) -> Self {
         self.schema = Some(schema.to_string());
