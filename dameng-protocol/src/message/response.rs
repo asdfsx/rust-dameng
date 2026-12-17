@@ -169,7 +169,7 @@ impl ExecRetInfo {
 // ---------------------------------------------------------------------------
 
 /// Column metadata from a query result.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Column {
     /// Column name.
     pub name: String,

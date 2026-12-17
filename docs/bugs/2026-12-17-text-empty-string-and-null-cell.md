@@ -30,13 +30,21 @@
   连接被关（`NotConnected`）——像 FETCH/OPE 应答解析对 NULL CLOB 单元格
   的字段长度判读错了，多读/少读了字节导致协议失步。
 
+## 2026-12-17 复核（bug 1 剥头修复后）
+
+| 用例 | 当前结果（lobMode=Locator 与 FetchAll 均测） |
+|---|---|
+| 非空 in-row TEXT | ✅ 55 字节 cell（0x01 头），`get::<String>` 正确 |
+| 空串 TEXT（字面量与参数化两条写路径） | ✅ 43 字节 in-row 头 + 零内容，读出空串；**-3433 未复现**（疑似原探针路径差异或服务器重启前后状态差异） |
+| NULL TEXT 单元格 | ❌ **两种 lobMode 都挂起**（比原报告更严重：不限于 FetchAll）——SELECT 到含 NULL TEXT 的行即等满 read_timeout 后断连 |
+
+复核命令要点：建表 `(ID INT, T TEXT)`，插入 1='hello 中文'、2=''（两种写法）、3=NULL，逐行 `WHERE ID=n` 单独 SELECT（挂起会销毁连接，需把 NULL 放最后测）。
+
 ## 待办
 
-1. 抓 wire capture（docs/dameng_wireshark.lua）对照官方 JDBC 对
-   空串/NULL TEXT 的 FETCH 应答格式；
-2. 空 case 短路：物化时识别零长 locator 直接写空串（in_row_cell(空)），
-   不发 LOBREAD；
-3. NULL case：对 CLOB 列 NULL 标记的解析修协议步进。
+1. 抓 wire capture（docs/dameng_wireshark.lua）对照官方 JDBC 对 NULL TEXT 行的 FETCH 应答格式——驱动大概率把 NULL TEXT 单元格的长度判读错（多读/少读字节致协议失步，等待永远不会到的帧）；
+2. 空 case 暂挂起（当前未复现，观察即可）；
+3. NULL case：对 CLOB/TEXT 列的 NULL 标记修协议步进；修复前用户可用 `WHERE T IS NOT NULL` 规避。
 
 ## 复现
 

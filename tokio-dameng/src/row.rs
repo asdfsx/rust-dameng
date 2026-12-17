@@ -604,9 +604,11 @@ fn decode_cell<'a>(
     };
     let is_lob = matches!(
         col.type_code,
-        // DM wire type 19 = TEXT/CLOB family (TEXT columns report 19, not
-        // the CLOB constant 14 — verified live against DM 8.1.2.128).
-        19 | dameng_protocol::message::dm_type::CLOB | dameng_protocol::message::dm_type::BLOB
+        // Wire codes (dm8/zzn.go via response::code): TEXT/CLOB report 19
+        // (not the old numbering's 14), BLOB is 12 — verified live against
+        // DM 8.1.2.128.
+        dameng_protocol::message::response::code::CLOB
+            | dameng_protocol::message::response::code::BLOB
     );
     if is_lob && value.first() == Some(&dameng_types::LOB_IN_ROW_FLAG) {
         if let Some(inline) = dameng_types::lob_in_row_data(value) {
@@ -751,6 +753,53 @@ impl Default for ResultSet {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_query_row_get_strips_in_row_lob_head() {
+        // regression: docs/bugs/2026-12-17-queryrow-get-does-not-strip-inrow-lob-head.md
+        use dameng_protocol::message::response::code;
+        use dameng_types::LOB_IN_ROW_FLAG;
+        let mk_head = |data: &[u8]| -> Vec<u8> {
+            let mut cell = vec![LOB_IN_ROW_FLAG];
+            cell.extend_from_slice(&[0u8; 8]);          // blob id etc.
+            cell.extend_from_slice(&(data.len() as i32).to_le_bytes());
+            cell
+        };
+        // old format: 13-byte head
+        let text = b"hello clob";
+        let mut old_cell = mk_head(text);
+        old_cell.extend_from_slice(text);
+        // extended format: pad to the 43-byte head shape
+        let mut ext_cell = mk_head(b"ext");
+        ext_cell.extend_from_slice(&vec![0u8; 43 - 13]);
+        ext_cell.extend_from_slice(b"ext");
+        assert!(dameng_types::lob_in_row_data(&old_cell).is_some());
+        assert!(dameng_types::lob_in_row_data(&ext_cell).is_some());
+
+        let cols = vec![
+            Column { name: "T19".into(), type_code: 19, ..Column::default() },
+            Column { name: "CLOB".into(), type_code: code::CLOB, ..Column::default() },
+            Column { name: "VC".into(), type_code: code::VARCHAR, ..Column::default() },
+        ];
+        let mut row = Row::new(vec![], std::sync::Arc::new(vec![]), ServerEncoding::Utf8);
+        row.values = vec![
+            Some(old_cell.clone()),
+            Some(ext_cell.clone()),
+            Some(b"plain".to_vec()),
+        ];
+        let qr = QueryRow { row: row.clone(), columns: cols.clone() };
+        assert_eq!(qr.get::<String>(0).unwrap(), "hello clob");
+        assert_eq!(qr.get::<String>(1).unwrap(), "ext");
+        assert_eq!(qr.get::<String>(2).unwrap(), "plain");
+
+        // borrowed path too
+        let rset = ResultSet::with_data(cols.clone(), vec![row], 1, 0);
+        for r in rset.iter_rows() {
+            assert_eq!(r.get::<String>(0).unwrap(), "hello clob");
+            assert_eq!(r.get::<String>(1).unwrap(), "ext");
+            assert_eq!(r.get::<String>(2).unwrap(), "plain");
+        }
+    }
+
     use super::*;
     use dameng_types::encoding::ServerEncoding;
 

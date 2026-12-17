@@ -1,7 +1,7 @@
 # QueryRow/QueryRowRef::get::<T>() 不剥离 in-row LOB 头，TEXT/CLOB 列读出脏字节
 
 - **日期**: 2026-12-17
-- **状态**: 已定位，待修复
+- **状态**: 已修复（2026-12-17）。tokio 版由 `decode_cell` 剥头；sync 版（dameng/src/row.rs）当日补齐同一实现——两 crate 的 `QueryRow::get` 与 `QueryRowRef::get` 全部走剥头路径，并各加回归测试（`test_query_row_get_strips_in_row_lob_head`，覆盖 13 字节旧头/43 字节扩展头/非 LOB 透传/借用迭代路径）。修复中一并纠正了类型码常量：列头用的是 wire 码（`response::code`，CLOB=19/BLOB=12），原实现误用旧编号 `dm_type::CLOB/BLOB`（14/13，13 在 wire 里是 BOOLEAN）。经 DM 8.1.2.128 实测：非空 in-row TEXT 读取正确。
 - **影响**: `tokio-dameng` 与 `dameng`（sync）两个 crate 的 `row.rs`（同一份拷贝实现）
 - **发现途径**: trustflow-capsule-manager 单元测试（rules 表含 4 个 TEXT 列）
 
