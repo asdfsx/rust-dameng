@@ -7,6 +7,16 @@
   （表空间实际全部 ONLINE，为服务器误报性错误）。**单列结果集读同一行
   完全正常**。写入方式（绑定 / 字面量）**无关**——此前"参数化绑定写
   路径"的归因有误，以本文为准。
+- **状态**: **已修复**（b1fa047b，2026-12-17）。真实根因不是本文假设的
+  "空串 cell 按 off-row locator 打包"，而是**同行的 id 列**：INT 值 2 的
+  cell 为 `02 00 00 00`，首字节恰为 LOB_OFF_ROW_FLAG(0x02)，FetchAll 物化
+  把它误当 off-row locator（无列类型门禁）→ 对不存在的 blob 发 LOBGETLEN
+  → -3433。本文矩阵逐条吻合：1 列 SELECT 无 INT cell 故不触发；写路径/
+  首次执行/语句池均与该 cell 无关。修复 = 物化按列类型门禁（仅 LOB 族
+  wire 码 19/12 与复合列），回归测试
+  `fetchall_int_column_with_02_leading_value_no_3433`。本文代码修复后输出：
+  `2col read ok: None` / `1col read ok: None` / `2col nonempty read ok:
+  Some("aGVsbG8=")`。空串读为 `None` 属服务器对空 TEXT 的 NULL 样返回语义。
 
 ## 环境
 
