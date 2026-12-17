@@ -1274,6 +1274,21 @@ impl Client {
         for row in &mut rs.rows {
             for (i, cell) in row.values.iter_mut().enumerate() {
                 let Some(col) = rs.columns.get(i) else { continue };
+                // Only LOB-family columns (and composite columns, whose
+                // cells are also off-row locators) can carry a locator.
+                // Without this gate an INT cell whose value happens to
+                // start with 0x02 (e.g. 2 = 02 00 00 00 LE) is mistaken for
+                // an off-row LOB and the driver sends LOBGETLEN against a
+                // nonexistent blob — the server answers -3433 表空间处于脱
+                // 机状态 (docs/bugs/2026-12-17-text-empty-string-and-null-cell.md).
+                let is_lob_col = matches!(
+                    col.type_code,
+                    dameng_protocol::message::response::code::CLOB
+                        | dameng_protocol::message::response::code::BLOB
+                ) || col.type_desc.is_some();
+                if !is_lob_col {
+                    continue;
+                }
                 let Some(raw) = cell.as_deref() else { continue };
                 if raw.first() != Some(&dameng_types::LOB_OFF_ROW_FLAG) {
                     continue;

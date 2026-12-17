@@ -1310,3 +1310,50 @@ async fn text_null_and_empty_rows_no_hang() {
     c.execute("DROP TABLE DM_TXT_EDGE").await.expect("drop");
     c.close().await.unwrap();
 }
+
+/// Regression for the -3433 half of docs/bugs/2026-12-17-text-empty-string-
+/// and-null-cell.md: FetchAll materialization treated ANY cell whose first
+/// byte is 0x02 as an off-row LOB locator — an INT column holding 2
+/// (02 00 00 00 LE) qualified, and the driver sent LOBGETLEN against a
+/// nonexistent blob; the server answered -3433 表空间处于脱机状态 for the
+/// whole query. Materialization is now gated on the column being LOB-family.
+#[tokio::test]
+async fn fetchall_int_column_with_02_leading_value_no_3433() {
+    if std::env::var("DM_TEST").is_err() {
+        return;
+    }
+    let mut opts = ConnectOptions::new(
+        &env("DM_HOST", "127.0.0.1"),
+        env("DM_PORT", "5236").parse().unwrap_or(5236),
+        &env("DM_USER", "SYSDBA"),
+        &env("DM_PASS", "SYSDBA001"),
+    );
+    opts.lob_mode = dameng_types::LobMode::FetchAll;
+    let mut c = Client::connect_with(&opts).await.expect("connect");
+    c.execute("DROP TABLE DM_LOB_GATE").await.ok();
+    c.execute("CREATE TABLE DM_LOB_GATE (ID INT, A TEXT, B TEXT, C TEXT, D TEXT)").await.expect("create");
+    let big = "L".repeat(3000);
+    c.execute_with_params(
+        "INSERT INTO DM_LOB_GATE VALUES (?, ?, ?, ?, ?)",
+        &[&5i32, &big, &"".to_string(), &"mid".to_string(), &"end".to_string()],
+    ).await.expect("ins big");
+    c.execute_with_params(
+        "INSERT INTO DM_LOB_GATE VALUES (?, ?, ?, ?, ?)",
+        &[&2i32, &"".to_string(), &"".to_string(), &"".to_string(), &"".to_string()],
+    ).await.expect("ins empty");
+    // ID=2 and ID=5: INT cells 02 00 00 00 / 05 00 00 00 (05 isn't a trigger,
+    // 02 is) plus mixed TEXT cells, one SELECT, FetchAll
+    let rs = c.query("SELECT ID, A, B, C, D FROM DM_LOB_GATE ORDER BY ID").await.expect("select must not -3433");
+    assert_eq!(rs.rows.len(), 2);
+    for row in rs.iter_rows() {
+        let id: i32 = row.get(0).expect("id");
+        let a: String = row.get(1).expect("a");
+        if id == 5 {
+            assert_eq!(a.len(), 3000, "big text must materialize fully");
+        } else {
+            assert_eq!(a, "", "empty TEXT reads as empty string");
+        }
+    }
+    c.execute("DROP TABLE DM_LOB_GATE").await.expect("drop");
+    c.close().await.unwrap();
+}

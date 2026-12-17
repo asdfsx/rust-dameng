@@ -74,10 +74,17 @@ NULL 挂起修复验证 ✅；空串 -3433 复现并完成写路径隔离：
 ## 待办
 
 1. ~~NULL TEXT 挂起~~（8b13139 已修复，帧标志分类）；
-2. **空串 TEXT 多列读取**：修复方向见最小复现文档——物化前识别零长
-   locator 直接置空内容，不发起 LOBREAD；或抓 wire capture 核对多列
-   FETCH 中空串 TEXT cell 的打包格式。规避方式：读取时避免 SELECT
-   多列带空串 TEXT（单列读正常），或业务侧以 NULL 代替空串。
+2. ~~空串 TEXT 多列读取 -3433~~（2026-12-17 第二轮排查**已修复**）——
+   **根因与空串无关**：FetchAll 物化循环把"首字节 = 0x02"的任何列的 cell
+   当作 off-row LOB locator、缺列类型门禁——INT 列的值恰好以 0x02 开头
+   （如 ID=2 → `02 00 00 00` LE）即触发：对不存在的 blob 发 LOBGETLEN
+   （载荷全零）→ 服务器答 -3433 表空间处于脱机状态，整个查询失败。
+   原报告归因空串是巧合（rules 表的 INT 主键值以 0x02 开头）。
+   **修复**：物化加列类型门禁（仅 LOB 族 wire 码 19/12 与复合列参与），
+   sync 同步；回归测试 `fetchall_int_column_with_02_leading_value_no_3433`
+   （4 TEXT 列 × 混合行 + 0x02 开头 INT 值）+ `text_null_and_empty_rows_no_hang`。
+   遗留语义：Locator 模式下部分响应里空串 TEXT 被服务器以 NULL cell 送回
+   （用户实测），驱动如实呈现；应用侧判空用 `IS NULL OR = ''`。
 
 ## 复现
 
