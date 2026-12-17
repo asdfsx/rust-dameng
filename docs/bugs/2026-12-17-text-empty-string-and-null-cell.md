@@ -1,7 +1,9 @@
 # TEXT/CLOB 两个边界值缺陷：空串报 -3433，NULL 读挂起 30s 断连
 
 - **日期**: 2026-12-17
-- **状态**: 已发现、已隔离；根因待查（不阻塞 capsule-manager：引擎永不写入空串/NULL 的 TEXT 值）
+- **状态**: NULL 挂起 **已修复**（2026-12-17）；空串 -3433 复核未复现（见下方复核表）
+- **根因（NULL 挂起，已定位并修复）**: 应答帧分类用了"body ≤ 30 字节 = 短 ACK 通知"的长度启发式——而 NULL-only TEXT 行的应答是 **14 字节的数据帧**（header 标志 = 0xa0，与 62 字节正常数据帧相同），被吞成 ACK 后死等永不到来的数据帧，直至 read_timeout 断连。修复：按 **header_area 字节 20 的帧标志**分类（wire 实测：ACK=0x01、数据=0xa0、错误=0x00），不再用长度。挂起只在池化语句的第 2+ 次执行出现（首次执行走 EXEC+OPE 路径，数据帧较大），与复现规律吻合。
+- **修复验证**: 两序列实测（NULL 先行/重复、非空×3 后 NULL）全部正确返回 `None`/内容；sync crate 因 bind 路由直接解析未受影响（实测 6 次 NULL 查询正常）；新增在线回归测试 `text_null_and_empty_rows_no_hang`（重复 NULL/非空/空串选择）
 - **影响**: `tokio-dameng`（sync `dameng` 未复测，实现同源大概率相同）
 - **发现途径**: trustflow-capsule-manager 的 TEXT 往返探针
   （.scratch/dameng-performance/dsn-schema-probe text-roundtrip bin）

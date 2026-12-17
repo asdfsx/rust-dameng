@@ -1272,3 +1272,41 @@ async fn auto_commit_dml_durability_across_connections() {
     c2.execute("DROP TABLE DM_AC_DUR").await.expect("drop");
     c2.close().await.unwrap();
 }
+
+/// Regression for docs/bugs/2026-12-17-text-empty-string-and-null-cell.md:
+/// a row whose only TEXT column is NULL answers with a tiny (14-byte) data
+/// frame — the old body-length heuristic (<=30) swallowed it as a short ACK
+/// notice and the query hung until read_timeout, destroying the connection.
+/// Repeated NULL/non-null/empty selects on one pooled statement must all
+/// complete (the hang hit the 2nd..4th executions, not the first).
+#[tokio::test]
+async fn text_null_and_empty_rows_no_hang() {
+    if std::env::var("DM_TEST").is_err() {
+        return;
+    }
+    let mut c = connect().await.expect("connect");
+    c.execute("DROP TABLE DM_TXT_EDGE").await.ok();
+    c.execute("CREATE TABLE DM_TXT_EDGE (ID INT, T TEXT)").await.expect("create");
+    c.execute("INSERT INTO DM_TXT_EDGE VALUES (1, 'hello')").await.expect("ins1");
+    c.execute("INSERT INTO DM_TXT_EDGE VALUES (2, NULL)").await.expect("ins2");
+    c.execute("INSERT INTO DM_TXT_EDGE VALUES (3, '')").await.expect("ins3");
+
+    // repeat: NULL first, then non-null, then NULL again, then empty — the
+    // hang reproduced on later executions of the pooled statement
+    for round in 0..2 {
+        let rs = c.query_with_params("SELECT T FROM DM_TXT_EDGE WHERE ID = 2", &[]).await.expect("null row");
+        assert!(rs.rows[0].values[0].is_none() || rs.rows[0].values[0].as_deref().map(|v| v.len() < 4).unwrap_or(false),
+            "NULL TEXT cell must be empty/marker, got {:?}",
+            rs.rows[0].values[0]);
+        let rs = c.query_with_params("SELECT T FROM DM_TXT_EDGE WHERE ID = 1", &[]).await.expect("text row");
+        let v: String = rs.iter_rows().next().unwrap().get(0).expect("col");
+        assert_eq!(v, "hello");
+        let _ = round;
+    }
+    // empty string
+    let rs = c.query_with_params("SELECT T FROM DM_TXT_EDGE WHERE ID = 3", &[]).await.expect("empty row");
+    let v: String = rs.iter_rows().next().unwrap().get(0).expect("col");
+    assert_eq!(v, "", "empty TEXT must read as an empty string");
+    c.execute("DROP TABLE DM_TXT_EDGE").await.expect("drop");
+    c.close().await.unwrap();
+}

@@ -2176,7 +2176,14 @@ impl Client {
                     )
                     .map_err(Error::Protocol)?;
                 }
-                if payload.len() <= 30 {
+                // Classify by the header flag byte 20 (wire-verified against
+                // DM 8.1.2.128): ACK notices carry 0x01, data frames 0xa0,
+                // errors 0x00. A body-length heuristic (<=30) misclassifies
+                // tiny data frames — a row whose only TEXT column is NULL
+                // answers with a 14-byte data frame, which the old check
+                // swallowed as an ACK and then hung waiting for data that
+                // never comes (docs/bugs/2026-12-17-text-empty-string-and-null-cell.md).
+                if frame.header_area.first() == Some(&0x01) {
                     seen += 1;
                     if seen > 16 {
                         return Err(Error::ConnectionFailed(
